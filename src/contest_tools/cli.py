@@ -10,10 +10,14 @@ from pathlib import Path
 
 from contest_tools import templates
 from contest_tools.workspace import (
-    build_generated_metadata,
+    discover_task_mapping,
+    normalize_label,
+    require_contest_dir,
+    require_task_dir,
     parse_task_labels,
     require_workspace_root,
-    write_json,
+    resolve_task_url,
+    upsert_project_metadata,
 )
 
 CPLIB_IMPORT_RE = re.compile(r"from cplib\.[^\s]*\.[^\s]* import")
@@ -73,29 +77,67 @@ def copy_to_clipboard(path: Path) -> None:
     print(f"Copied {path.name} to clipboard")
 
 
+def ensure_task_scaffold(task_dir: Path, *, include_test_templates: bool) -> None:
+    task_dir.mkdir(exist_ok=True)
+    (task_dir / "test").mkdir(exist_ok=True)
+    write_file_if_missing(task_dir / "main.py", templates.MAIN_TEMPLATE, executable=True)
+    if include_test_templates:
+        write_file_if_missing(task_dir / "generator.py", templates.GENERATOR_TEMPLATE)
+        write_file_if_missing(task_dir / "judge.py", templates.JUDGE_TEMPLATE)
+        write_file_if_missing(task_dir / "naive.py", templates.NAIVE_TEMPLATE)
+        write_file_if_missing(task_dir / "tester.py", templates.TESTER_TEMPLATE, executable=True)
+
+
 def command_new(args: argparse.Namespace) -> int:
     workspace_root = require_workspace_root(Path.cwd(), args.workspace)
     contest_id = args.contest_id
     labels = parse_task_labels(args.tasks, contest_id)
     contest_dir = workspace_root / "contests" / contest_id
     contest_dir.mkdir(parents=True, exist_ok=True)
+    created: dict[str, str] = {}
 
     for label in labels:
         task_dir = contest_dir / label
-        task_dir.mkdir(exist_ok=True)
-        (task_dir / "test").mkdir(exist_ok=True)
-        write_file_if_missing(task_dir / "main.py", templates.MAIN_TEMPLATE, executable=True)
-        if not args.no_test_templates:
-            write_file_if_missing(task_dir / "generator.py", templates.GENERATOR_TEMPLATE)
-            write_file_if_missing(task_dir / "judge.py", templates.JUDGE_TEMPLATE)
-            write_file_if_missing(task_dir / "naive.py", templates.NAIVE_TEMPLATE)
-            write_file_if_missing(task_dir / "tester.py", templates.TESTER_TEMPLATE, executable=True)
+        ensure_task_scaffold(task_dir, include_test_templates=not args.no_test_templates)
+        created[normalize_label(label)] = label
 
-    metadata_path = contest_dir / "contest.cp.json"
-    if not metadata_path.exists():
-        write_json(metadata_path, build_generated_metadata(contest_id, labels))
+    metadata_path = upsert_project_metadata(contest_dir, created)
 
     print(f"Created scaffold for {contest_id} in {contest_dir}")
+    print(f"Updated metadata: {metadata_path.name}")
+    return 0
+
+
+def command_add(args: argparse.Namespace) -> int:
+    contest_dir = require_contest_dir(Path.cwd(), args.contest_dir)
+    mapping = discover_task_mapping(contest_dir)
+    additions: dict[str, str] = {}
+
+    for raw_label in args.labels:
+        label = normalize_label(raw_label)
+        relative = mapping.get(label, label)
+        task_dir = contest_dir / relative
+        ensure_task_scaffold(task_dir, include_test_templates=not args.no_test_templates)
+        additions[label] = relative
+
+    metadata_path = upsert_project_metadata(contest_dir, additions)
+    labels = ", ".join(args.labels)
+    print(f"Ensured tasks {labels} in {contest_dir}")
+    print(f"Updated metadata: {metadata_path.name}")
+    return 0
+
+
+def command_open(args: argparse.Namespace) -> int:
+    contest_dir = require_contest_dir(Path.cwd(), args.contest_dir)
+    mapping = discover_task_mapping(contest_dir)
+    label = normalize_label(args.label)
+    relative = mapping.get(label, label)
+    target = contest_dir / relative
+    if args.file is not None:
+        target = target / args.file
+    if not target.exists():
+        raise SystemExit(f"path not found: {target}")
+    print(target)
     return 0
 
 
@@ -157,8 +199,52 @@ def command_test(args: argparse.Namespace) -> int:
     return 0
 
 
-def command_submit(_: argparse.Namespace) -> int:
-    raise SystemExit("ct submit is not implemented yet; keep using the legacy acc-based submission flow for now")
+def command_submit(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    contest_dir = task_dir.parent
+
+    script_path = (task_dir / args.script).resolve()
+    if not script_path.is_file():
+        raise SystemExit(f"script not found: {script_path}")
+
+    submit_path = script_path
+    if has_cplib_imports(script_path):
+        output_path = task_dir / args.output
+        expand_args = argparse.Namespace(script=str(script_path), output=str(output_path), copy=False)
+        command_expand(expand_args)
+        submit_path = output_path.resolve()
+
+    url = args.url or resolve_task_url(contest_dir, task_dir)
+
+    cmd = ["oj", "submit"]
+    if args.language is not None:
+        cmd.extend(["--language", args.language])
+    if args.guess:
+        cmd.append("--guess")
+    else:
+        cmd.append("--no-guess")
+    cmd.extend(["--guess-python-version", args.python_version])
+    cmd.extend(["--guess-python-interpreter", args.python_interpreter])
+    cmd.extend(["--wait", str(args.wait)])
+    if args.open:
+        cmd.append("--open")
+    else:
+        cmd.append("--no-open")
+    if args.yes:
+        cmd.append("--yes")
+    cmd.extend([url, submit_path.name])
+
+    if args.dry_run:
+        print(f"Resolved task URL: {url}")
+        print(f"Resolved submit file: {submit_path}")
+        print("Dry run command:")
+        print(" ".join(cmd))
+        return 0
+
+    print(f"Resolved task URL: {url}")
+    print(f"Resolved submit file: {submit_path}")
+    run_checked(cmd, cwd=submit_path.parent)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -171,6 +257,18 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("--tasks", help="comma-separated task labels")
     new_parser.add_argument("--no-test-templates", action="store_true")
     new_parser.set_defaults(func=command_new)
+
+    add_parser = subparsers.add_parser("add", help="add task scaffolds inside an existing contest")
+    add_parser.add_argument("labels", nargs="+")
+    add_parser.add_argument("--contest-dir")
+    add_parser.add_argument("--no-test-templates", action="store_true")
+    add_parser.set_defaults(func=command_add)
+
+    open_parser = subparsers.add_parser("open", help="print the path to a task directory or file")
+    open_parser.add_argument("label")
+    open_parser.add_argument("--contest-dir")
+    open_parser.add_argument("--file")
+    open_parser.set_defaults(func=command_open)
 
     expand_parser = subparsers.add_parser("expand", help="expand cplib imports for submission")
     expand_parser.add_argument("script", nargs="?", default="main.py")
@@ -186,7 +284,19 @@ def build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
     test_parser.set_defaults(func=command_test)
 
-    submit_parser = subparsers.add_parser("submit", help="placeholder for future submission support")
+    submit_parser = subparsers.add_parser("submit", help="submit the current task with oj")
+    submit_parser.add_argument("script", nargs="?", default="main.py")
+    submit_parser.add_argument("--task-dir")
+    submit_parser.add_argument("--url")
+    submit_parser.add_argument("--output", default="submit.py")
+    submit_parser.add_argument("--language")
+    submit_parser.add_argument("--python-version", choices=["2", "3", "auto", "all"], default="auto")
+    submit_parser.add_argument("--python-interpreter", choices=["cpython", "pypy", "all"], default="pypy")
+    submit_parser.add_argument("--wait", type=float, default=0.0)
+    submit_parser.add_argument("--open", action=argparse.BooleanOptionalAction, default=False)
+    submit_parser.add_argument("--yes", action=argparse.BooleanOptionalAction, default=True)
+    submit_parser.add_argument("--guess", action=argparse.BooleanOptionalAction, default=True)
+    submit_parser.add_argument("--dry-run", action="store_true")
     submit_parser.set_defaults(func=command_submit)
     return parser
 
