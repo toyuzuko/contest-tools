@@ -350,8 +350,7 @@ def test_test_does_not_submit_when_sample_tests_fail(tmp_path: Path, monkeypatch
     monkeypatch.setattr(cli, "run_checked", failing_run_checked)
     monkeypatch.setattr(cli, "command_submit", lambda args: submitted.append(args) or 0)
 
-    with pytest.raises(subprocess.CalledProcessError):
-        cli.main(["test", "--submit"])
+    assert cli.main(["test", "--submit"]) == 1
     assert submitted == []
 
 
