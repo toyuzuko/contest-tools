@@ -205,6 +205,80 @@ def test_open_can_launch_vscode_without_printing(tmp_path: Path, monkeypatch: py
     assert launched == [(["/usr/bin/code", str(task_dir)], None)]
 
 
+def test_open_can_run_configured_layout_from_task_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[open.layouts.nvim_task]",
+                "command = [",
+                '  "nvim",',
+                '  "-c", "edit {problem_ja_md}",',
+                '  "-c", "vsplit {main_py}",',
+                '  "-c", "normal \\\\<Space>tt",',
+                "]",
+                "print_path = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["open", "--layout", "nvim_task"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [
+        (
+            [
+                "nvim",
+                "-c",
+                f"edit {task_dir / 'problem.ja.md'}",
+                "-c",
+                f"vsplit {task_dir / 'main.py'}",
+                "-c",
+                "normal \\<Space>tt",
+            ],
+            task_dir,
+        )
+    ]
+
+
+def test_open_layout_can_still_print_target_path_when_requested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[open.layouts.nvim_task]",
+                'command = ["nvim", "{task_dir}"]',
+                "print_path = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["open", "--layout", "nvim_task", "--print-path"]) == 0
+
+    assert capsys.readouterr().out.strip() == str(task_dir)
+    assert launched == [(["nvim", str(task_dir)], task_dir)]
+
+
 def test_main_new_archives_current_and_creates_fresh_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     workspace, contest_dir = build_workspace(tmp_path, "abc999")
     task_dir = contest_dir / "A"
@@ -215,11 +289,12 @@ def test_main_new_archives_current_and_creates_fresh_template(tmp_path: Path, mo
     generated_ids = iter(["20260321-120000"])
     monkeypatch.setattr(main_versions, "make_archive_id", lambda: next(generated_ids))
     monkeypatch.chdir(task_dir)
+    monkeypatch.setattr("builtins.input", lambda prompt: "y" if "Save current" in prompt else "retry")
 
-    assert cli.main(["main", "new", "retry"]) == 0
+    assert cli.main(["main", "new"]) == 0
 
     out = capsys.readouterr().out
-    assert "Archived main.py as 20260321-120000 (retry)" in out
+    assert "Archived current main.py as 20260321-120000 (retry)" in out
     assert "Created fresh main.py" in out
     assert "def main() -> None:" in main_path.read_text(encoding="utf-8")
 
@@ -244,7 +319,7 @@ def test_main_use_switches_by_name_and_preserves_current_main(tmp_path: Path, mo
     assert cli.main(["main", "save", "first"]) == 0
 
     main_path.write_text("print('second')\n", encoding="utf-8")
-    assert cli.main(["main", "use", "first", "--save-as", "second"]) == 0
+    assert cli.main(["main", "use", "first", "--save-current", "always", "--save-as", "second"]) == 0
 
     out = capsys.readouterr().out
     assert "Switched main.py to 20260321-120000 (first)" in out
@@ -255,6 +330,112 @@ def test_main_use_switches_by_name_and_preserves_current_main(tmp_path: Path, mo
         ("20260321-120000", "first"),
         ("20260321-120500", "second"),
     ]
+
+
+def test_main_save_prompts_for_optional_name_and_allows_blank(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('snapshot')\n", encoding="utf-8")
+
+    generated_ids = iter(["20260321-120000", "20260321-120500"])
+    monkeypatch.setattr(main_versions, "make_archive_id", lambda: next(generated_ids))
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+
+    assert cli.main(["main", "save"]) == 0
+    main_path.write_text("print('snapshot-2')\n", encoding="utf-8")
+    assert cli.main(["main", "save"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Saved main.py as 20260321-120000 (unnamed)" in out
+    assert "Saved main.py as 20260321-120500 (unnamed)" in out
+
+    entries = main_versions.load_archive_index(task_dir)
+    assert [(entry["id"], entry["name"]) for entry in entries] == [
+        ("20260321-120000", ""),
+        ("20260321-120500", ""),
+    ]
+
+
+def test_main_new_can_discard_current_main_when_not_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('old')\n", encoding="utf-8")
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+
+    assert cli.main(["main", "new"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Discarding current main.py" in out
+    assert "Created fresh main.py" in out
+    assert "def main() -> None:" in main_path.read_text(encoding="utf-8")
+    assert main_versions.load_archive_index(task_dir) == []
+
+
+def test_main_use_can_prompt_for_unnamed_archive_before_switch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('first')\n", encoding="utf-8")
+
+    generated_ids = iter(["20260321-120000", "20260321-120500"])
+    monkeypatch.setattr(main_versions, "make_archive_id", lambda: next(generated_ids))
+    monkeypatch.chdir(task_dir)
+
+    assert cli.main(["main", "save", "first"]) == 0
+
+    main_path.write_text("print('second')\n", encoding="utf-8")
+    answers = iter(["y", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    assert cli.main(["main", "use", "first"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Archived current main.py as 20260321-120500 (unnamed)" in out
+    assert "Switched main.py to 20260321-120000 (first)" in out
+    assert main_path.read_text(encoding="utf-8") == "print('first')\n"
+
+    entries = main_versions.load_archive_index(task_dir)
+    assert [(entry["id"], entry["name"]) for entry in entries] == [
+        ("20260321-120000", "first"),
+        ("20260321-120500", ""),
+    ]
+
+
+def test_main_save_rejects_duplicate_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('first')\n", encoding="utf-8")
+
+    generated_ids = iter(["20260321-120000"])
+    monkeypatch.setattr(main_versions, "make_archive_id", lambda: next(generated_ids))
+    monkeypatch.chdir(task_dir)
+
+    assert cli.main(["main", "save", "first"]) == 0
+
+    main_path.write_text("print('second')\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="saved name already exists: first"):
+        cli.main(["main", "save", "first"])
+
+
+def test_main_save_rejects_archive_id_like_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('hello')\n", encoding="utf-8")
+    monkeypatch.chdir(task_dir)
+
+    with pytest.raises(SystemExit, match="saved name must not look like an archive id: 20260321-120000"):
+        cli.main(["main", "save", "20260321-120000"])
 
 
 def test_main_list_shows_current_and_saved_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -283,6 +464,104 @@ def test_main_list_shows_current_and_saved_versions(tmp_path: Path, monkeypatch:
     lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
     assert lines[0] == f"current\t-\t-\t{main_path}"
     assert lines[1] == f"saved\t20260321-120000\tfirst\t{task_dir / '.ct-main' / '20260321-120000-first.py'}"
+
+
+def test_main_delete_removes_selected_saved_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('current')\n", encoding="utf-8")
+    (task_dir / ".ct-main").mkdir()
+    write_json(
+        task_dir / ".ct-main" / "index.json",
+        [
+            {
+                "id": "20260321-120000",
+                "name": "first",
+                "file": "20260321-120000-first.py",
+                "saved_at": "2026-03-21T12:00:00+09:00",
+            },
+            {
+                "id": "20260321-120500",
+                "name": "",
+                "file": "20260321-120500.py",
+                "saved_at": "2026-03-21T12:05:00+09:00",
+            },
+        ],
+    )
+    (task_dir / ".ct-main" / "20260321-120000-first.py").write_text("print('first')\n", encoding="utf-8")
+    (task_dir / ".ct-main" / "20260321-120500.py").write_text("print('second')\n", encoding="utf-8")
+    monkeypatch.chdir(task_dir)
+
+    assert cli.main(["main", "delete", "first"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Deleted saved main.py version 20260321-120000 (first)" in out
+    assert not (task_dir / ".ct-main" / "20260321-120000-first.py").exists()
+    assert (task_dir / ".ct-main" / "20260321-120500.py").exists()
+    entries = main_versions.load_archive_index(task_dir)
+    assert [(entry["id"], entry["name"]) for entry in entries] == [("20260321-120500", "")]
+
+
+def test_main_purge_can_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / ".ct-main").mkdir()
+    write_json(
+        task_dir / ".ct-main" / "index.json",
+        [
+            {
+                "id": "20260321-120000",
+                "name": "first",
+                "file": "20260321-120000-first.py",
+                "saved_at": "2026-03-21T12:00:00+09:00",
+            }
+        ],
+    )
+    (task_dir / ".ct-main" / "20260321-120000-first.py").write_text("print('first')\n", encoding="utf-8")
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+
+    assert cli.main(["main", "purge"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Cancelled purge" in out
+    assert (task_dir / ".ct-main" / "index.json").exists()
+    assert (task_dir / ".ct-main" / "20260321-120000-first.py").exists()
+
+
+def test_main_purge_removes_all_saved_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / ".ct-main").mkdir()
+    write_json(
+        task_dir / ".ct-main" / "index.json",
+        [
+            {
+                "id": "20260321-120000",
+                "name": "first",
+                "file": "20260321-120000-first.py",
+                "saved_at": "2026-03-21T12:00:00+09:00",
+            },
+            {
+                "id": "20260321-120500",
+                "name": "",
+                "file": "20260321-120500.py",
+                "saved_at": "2026-03-21T12:05:00+09:00",
+            },
+        ],
+    )
+    (task_dir / ".ct-main" / "20260321-120000-first.py").write_text("print('first')\n", encoding="utf-8")
+    (task_dir / ".ct-main" / "20260321-120500.py").write_text("print('second')\n", encoding="utf-8")
+    monkeypatch.chdir(task_dir)
+
+    assert cli.main(["main", "purge", "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Deleted 2 saved main.py version(s)" in out
+    assert not (task_dir / ".ct-main").exists()
 
 
 def test_test_can_trigger_submit_after_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

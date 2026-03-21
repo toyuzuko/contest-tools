@@ -7,11 +7,28 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from contest_tools.atcoder import fetch_contest_metadata, fetch_task_statements
-from contest_tools.main_versions import archived_file_path, load_archive_index, resolve_main_version, save_main_version
-from contest_tools.templates import load_submit_defaults, load_template_bundle
+from contest_tools.main_versions import (
+    archived_file_path,
+    delete_main_version,
+    load_archive_index,
+    purge_main_versions,
+    resolve_main_version,
+    save_main_version,
+)
+from contest_tools.submissions import (
+    build_submission_state,
+    extract_submission_url,
+    fetch_submission_status,
+    is_final_submission_status,
+    latest_submission_state_path,
+    load_latest_submission_state,
+    save_latest_submission_state,
+)
+from contest_tools.templates import OpenLayout, load_open_layouts, load_submit_defaults, load_template_bundle
 from contest_tools.workspace import (
     build_project_metadata,
     build_task_entry,
@@ -43,6 +60,28 @@ def write_file(path: Path, content: str, *, executable: bool = False, overwrite:
 def run_checked(cmd: list[str], *, cwd: Path | None = None) -> None:
     print("Running:", " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def run_checked_live(cmd: list[str], *, cwd: Path | None = None) -> str:
+    print("Running:", " ".join(cmd))
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    chunks: list[str] = []
+    for line in proc.stdout:
+        print(line, end="")
+        chunks.append(line)
+    returncode = proc.wait()
+    output = "".join(chunks)
+    if returncode != 0:
+        raise subprocess.CalledProcessError(returncode, cmd, output=output)
+    return output
 
 
 def run_passthrough(cmd: list[str], *, cwd: Path | None = None) -> int:
@@ -107,6 +146,44 @@ def run_optional_launcher(args: list[str], *, tool_name: str) -> None:
     if executable is None:
         raise SystemExit(f"{tool_name} launcher not found: {args[0]}")
     run_checked([executable, *args[1:]])
+
+
+def _resolve_open_task_dir(start: Path, contest_dir_arg: str | None, label: str | None) -> tuple[Path, Path]:
+    if label is None:
+        task_dir = find_task_dir(start)
+        if task_dir is None:
+            raise SystemExit("label is required unless `ct open` is run inside a task directory")
+        return task_dir.parent, task_dir
+
+    contest_dir = require_contest_dir(start, contest_dir_arg)
+    mapping = discover_task_mapping(contest_dir)
+    normalized = normalize_label(label)
+    relative = mapping.get(normalized, normalized)
+    return contest_dir, contest_dir / relative
+
+
+def _build_open_layout_context(contest_dir: Path, task_dir: Path, target: Path) -> dict[str, str]:
+    return {
+        "contest_dir": str(contest_dir),
+        "task_dir": str(task_dir),
+        "target": str(target),
+        "task_label": task_dir.name,
+        "main_py": str(task_dir / "main.py"),
+        "submit_py": str(task_dir / "submit.py"),
+        "problem_ja_md": str(task_dir / "problem.ja.md"),
+        "problem_en_md": str(task_dir / "problem.en.md"),
+        "generator_py": str(task_dir / "generator.py"),
+        "judge_py": str(task_dir / "judge.py"),
+        "naive_py": str(task_dir / "naive.py"),
+        "tester_py": str(task_dir / "tester.py"),
+    }
+
+
+def _format_open_layout_command(layout: OpenLayout, context: dict[str, str]) -> list[str]:
+    try:
+        return [part.format_map(context) for part in layout.command]
+    except KeyError as exc:
+        raise SystemExit(f"unknown open layout placeholder: {exc.args[0]}") from exc
 
 
 def _task_url_pairs_from_labels(contest_dir: Path, labels: list[str]) -> list[tuple[Path, str]]:
@@ -420,18 +497,32 @@ def command_auth_import_cookie(args: argparse.Namespace) -> int:
 
 
 def command_open(args: argparse.Namespace) -> int:
-    contest_dir = require_contest_dir(Path.cwd(), args.contest_dir)
-    mapping = discover_task_mapping(contest_dir)
-    label = normalize_label(args.label)
-    relative = mapping.get(label, label)
-    target = contest_dir / relative
+    contest_dir, task_dir = _resolve_open_task_dir(Path.cwd(), args.contest_dir, args.label)
+    target = task_dir
     if args.file is not None:
         target = target / args.file
     if not target.exists():
         raise SystemExit(f"path not found: {target}")
 
-    if args.print_path:
+    layout = None
+    if args.layout is not None:
+        workspace_root = require_workspace_root(task_dir, None)
+        layouts = load_open_layouts(workspace_root)
+        layout = layouts.get(args.layout)
+        if layout is None:
+            raise SystemExit(f"open layout not found: {args.layout}")
+
+    print_path = args.print_path
+    if print_path is None:
+        print_path = layout.print_path if layout is not None and layout.print_path is not None else True
+
+    if print_path:
         print(target)
+
+    if layout is not None:
+        context = _build_open_layout_context(contest_dir, task_dir, target)
+        run_checked(_format_open_layout_command(layout, context), cwd=task_dir)
+        return 0
 
     if args.reveal:
         run_optional_launcher(["open", "-R", str(target)], tool_name="Finder reveal")
@@ -448,9 +539,58 @@ def command_open(args: argparse.Namespace) -> int:
 def command_main_save(args: argparse.Namespace) -> int:
     task_dir = require_task_dir(Path.cwd(), args.task_dir)
     script_path = (task_dir / args.script).resolve()
-    entry = save_main_version(task_dir, script_path, name=args.name)
+    save_name = args.name
+    if save_name is None:
+        save_name = prompt_optional_name("Saved name (optional; press Enter for unnamed):")
+    entry = save_main_version(task_dir, script_path, name=save_name)
     print(f"Saved {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
     return 0
+
+
+def prompt_yes_no(message: str, *, default: bool = False) -> bool:
+    suffix = "[Y/n]" if default else "[y/N]"
+    try:
+        answer = input(f"{message} {suffix} ").strip().lower()
+    except EOFError:
+        return default
+    if not answer:
+        return default
+    if answer in {"y", "yes"}:
+        return True
+    if answer in {"n", "no"}:
+        return False
+    raise SystemExit(f"invalid answer: {answer}")
+
+
+def prompt_optional_name(message: str) -> str | None:
+    try:
+        answer = input(f"{message} ").strip()
+    except EOFError:
+        return None
+    return answer or None
+
+
+def maybe_save_current_main(task_dir: Path, script_path: Path, *, save_mode: str, save_name: str | None) -> None:
+    if not script_path.exists():
+        return
+
+    should_save = False
+    if save_mode == "always":
+        should_save = True
+    elif save_mode == "never":
+        should_save = False
+    else:
+        should_save = prompt_yes_no(f"Save current {script_path.name} before replacing it?", default=False)
+
+    if should_save:
+        if save_name is None and save_mode == "ask":
+            save_name = prompt_optional_name("Saved name (optional; press Enter for unnamed):")
+        entry = save_main_version(task_dir, script_path, name=save_name)
+        print(f"Archived current {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
+    elif save_mode == "never":
+        return
+    else:
+        print(f"Discarding current {script_path.name}")
 
 
 def command_main_new(args: argparse.Namespace) -> int:
@@ -459,9 +599,7 @@ def command_main_new(args: argparse.Namespace) -> int:
     workspace_root = require_workspace_root(task_dir, None)
     templates = load_template_bundle(workspace_root)
 
-    if script_path.exists():
-        entry = save_main_version(task_dir, script_path, name=args.name)
-        print(f"Archived {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
+    maybe_save_current_main(task_dir, script_path, save_mode=args.save_current, save_name=None)
 
     script_path.write_text(templates.read("main"), encoding="utf-8")
     script_path.chmod(0o755)
@@ -485,14 +623,32 @@ def command_main_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_main_delete(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    deleted = delete_main_version(task_dir, args.selector)
+    print(f"Deleted saved {args.script} version {deleted['id']} ({deleted.get('name') or 'unnamed'})")
+    return 0
+
+
+def command_main_purge(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    if not args.yes:
+        confirmed = prompt_yes_no(f"Delete all saved {args.script} versions?", default=False)
+        if not confirmed:
+            print("Cancelled purge")
+            return 0
+
+    deleted_count = purge_main_versions(task_dir)
+    print(f"Deleted {deleted_count} saved {args.script} version(s)")
+    return 0
+
+
 def command_main_use(args: argparse.Namespace) -> int:
     task_dir = require_task_dir(Path.cwd(), args.task_dir)
     script_path = (task_dir / args.script).resolve()
     selected = resolve_main_version(task_dir, args.selector)
 
-    if script_path.exists():
-        entry = save_main_version(task_dir, script_path, name=args.save_as)
-        print(f"Archived current {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
+    maybe_save_current_main(task_dir, script_path, save_mode=args.save_current, save_name=args.save_as)
 
     shutil.copyfile(archived_file_path(task_dir, selected), script_path)
     script_path.chmod(0o755)
@@ -640,8 +796,74 @@ def command_submit(args: argparse.Namespace) -> int:
 
     print(f"Resolved task URL: {url}")
     print(f"Resolved submit file: {submit_path}")
-    run_checked(cmd, cwd=submit_path.parent)
+    output = run_checked_live(cmd, cwd=submit_path.parent)
+    submission_url = extract_submission_url(output)
+    if submission_url is not None:
+        state = build_submission_state(
+            submission_url=submission_url,
+            task_url=url,
+            submit_file=str(submit_path),
+        )
+        state_path = save_latest_submission_state(task_dir, state)
+        print(f"Saved latest submission state: {state_path}")
+    else:
+        print("Warning: failed to detect submission URL from submit output")
     return 0
+
+
+def _resolve_submission_target(args: argparse.Namespace) -> tuple[Path | None, str]:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir) if args.task_dir is not None else find_task_dir(Path.cwd())
+    if args.url is not None:
+        return task_dir, args.url
+    if task_dir is None:
+        raise SystemExit("failed to locate task directory; specify --task-dir or --url")
+    state = load_latest_submission_state(task_dir)
+    submission_url = state.get("submission_url")
+    if not isinstance(submission_url, str) or not submission_url:
+        raise SystemExit("latest submission state is missing submission_url")
+    return task_dir, submission_url
+
+
+def _print_submission_status(status_data: dict[str, object]) -> None:
+    print(f"Submission: {status_data['submission_url']}")
+    print(f"Status: {status_data['status']}")
+    if status_data.get("score"):
+        print(f"Score: {status_data['score']}")
+    if status_data.get("exec_time"):
+        print(f"Execution Time: {status_data['exec_time']}")
+    if status_data.get("memory"):
+        print(f"Memory: {status_data['memory']}")
+
+
+def command_status(args: argparse.Namespace) -> int:
+    task_dir, submission_url = _resolve_submission_target(args)
+    status_data = fetch_submission_status(submission_url)
+    if task_dir is not None:
+        latest_state = load_latest_submission_state(task_dir) if latest_submission_state_path(task_dir).is_file() else {}
+        latest_state.update(status_data)
+        save_latest_submission_state(task_dir, latest_state)
+    _print_submission_status(status_data)
+    return 0
+
+
+def command_watch(args: argparse.Namespace) -> int:
+    task_dir, submission_url = _resolve_submission_target(args)
+    last_status: str | None = None
+    while True:
+        status_data = fetch_submission_status(submission_url)
+        if task_dir is not None:
+            latest_state = load_latest_submission_state(task_dir) if latest_submission_state_path(task_dir).is_file() else {}
+            latest_state.update(status_data)
+            save_latest_submission_state(task_dir, latest_state)
+
+        current_status = str(status_data["status"])
+        if current_status != last_status:
+            _print_submission_status(status_data)
+            last_status = current_status
+
+        if bool(status_data.get("finished")) or is_final_submission_status(current_status):
+            return 0 if current_status == "AC" else 1
+        time.sleep(args.interval)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -703,7 +925,7 @@ def build_parser() -> argparse.ArgumentParser:
     auth_import_cookie_parser.add_argument("--cookie-path")
     auth_import_cookie_parser.set_defaults(func=command_auth_import_cookie)
 
-    main_parser = subparsers.add_parser("main", help="save, list, and switch main.py implementations")
+    main_parser = subparsers.add_parser("main", help="save, list, delete, and switch main.py implementations")
     main_subparsers = main_parser.add_subparsers(dest="main_command", required=True)
 
     main_save_parser = main_subparsers.add_parser("save", help="save the current main.py without replacing it")
@@ -712,10 +934,10 @@ def build_parser() -> argparse.ArgumentParser:
     main_save_parser.add_argument("--script", default="main.py")
     main_save_parser.set_defaults(func=command_main_save)
 
-    main_new_parser = main_subparsers.add_parser("new", help="archive the current main.py and create a fresh one")
-    main_new_parser.add_argument("name", nargs="?")
+    main_new_parser = main_subparsers.add_parser("new", help="create a fresh main.py, optionally saving the current one first")
     main_new_parser.add_argument("--task-dir")
     main_new_parser.add_argument("--script", default="main.py")
+    main_new_parser.add_argument("--save-current", choices=("ask", "always", "never"), default="ask")
     main_new_parser.set_defaults(func=command_main_new)
 
     main_list_parser = main_subparsers.add_parser("list", help="list saved main.py implementations")
@@ -723,18 +945,32 @@ def build_parser() -> argparse.ArgumentParser:
     main_list_parser.add_argument("--script", default="main.py")
     main_list_parser.set_defaults(func=command_main_list)
 
-    main_use_parser = main_subparsers.add_parser("use", help="switch main.py to a saved implementation")
+    main_delete_parser = main_subparsers.add_parser("delete", help="delete one saved main.py implementation")
+    main_delete_parser.add_argument("selector")
+    main_delete_parser.add_argument("--task-dir")
+    main_delete_parser.add_argument("--script", default="main.py")
+    main_delete_parser.set_defaults(func=command_main_delete)
+
+    main_purge_parser = main_subparsers.add_parser("purge", help="delete all saved main.py implementations")
+    main_purge_parser.add_argument("--task-dir")
+    main_purge_parser.add_argument("--script", default="main.py")
+    main_purge_parser.add_argument("--yes", action="store_true")
+    main_purge_parser.set_defaults(func=command_main_purge)
+
+    main_use_parser = main_subparsers.add_parser("use", help="switch main.py to a saved implementation, optionally saving the current one first")
     main_use_parser.add_argument("selector")
     main_use_parser.add_argument("--save-as")
     main_use_parser.add_argument("--task-dir")
     main_use_parser.add_argument("--script", default="main.py")
+    main_use_parser.add_argument("--save-current", choices=("ask", "always", "never"), default="ask")
     main_use_parser.set_defaults(func=command_main_use)
 
     open_parser = subparsers.add_parser("open", help="print the path to a task directory or file")
-    open_parser.add_argument("label")
+    open_parser.add_argument("label", nargs="?")
     open_parser.add_argument("--contest-dir")
     open_parser.add_argument("--file")
-    open_parser.add_argument("--print-path", action=argparse.BooleanOptionalAction, default=True)
+    open_parser.add_argument("--layout")
+    open_parser.add_argument("--print-path", action=argparse.BooleanOptionalAction, default=None)
     open_parser.add_argument("--open", dest="open_target", action=argparse.BooleanOptionalAction, default=False)
     open_parser.add_argument("--reveal", action=argparse.BooleanOptionalAction, default=False)
     open_parser.add_argument("--code", action=argparse.BooleanOptionalAction, default=False)
@@ -778,6 +1014,17 @@ def build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument("--guess", action=argparse.BooleanOptionalAction, default=None)
     submit_parser.add_argument("--dry-run", action="store_true")
     submit_parser.set_defaults(func=command_submit)
+
+    status_parser = subparsers.add_parser("status", help="show the latest saved submission status")
+    status_parser.add_argument("--task-dir")
+    status_parser.add_argument("--url")
+    status_parser.set_defaults(func=command_status)
+
+    watch_parser = subparsers.add_parser("watch", help="poll the latest saved submission until it finishes")
+    watch_parser.add_argument("--task-dir")
+    watch_parser.add_argument("--url")
+    watch_parser.add_argument("--interval", type=float, default=2.0)
+    watch_parser.set_defaults(func=command_watch)
     return parser
 
 

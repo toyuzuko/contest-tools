@@ -49,6 +49,12 @@ class SubmitDefaults:
     guess: bool | None = None
 
 
+@dataclass(frozen=True)
+class OpenLayout:
+    command: tuple[str, ...]
+    print_path: bool | None = None
+
+
 def _load_config(workspace_root: Path | None) -> tuple[dict, Path | None]:
     if workspace_root is None:
         return {}, None
@@ -141,3 +147,33 @@ def load_submit_defaults(workspace_root: Path | None) -> SubmitDefaults:
         yes=get_optional_bool("yes"),
         guess=get_optional_bool("guess"),
     )
+
+
+def load_open_layouts(workspace_root: Path | None) -> dict[str, OpenLayout]:
+    config, config_path = _load_config(workspace_root)
+    if workspace_root is None or config_path is None:
+        return {}
+
+    open_config = config.get("open", {})
+    if not isinstance(open_config, dict):
+        raise SystemExit(f"[open] must be a table in {config_path}")
+
+    layouts = open_config.get("layouts", {})
+    if not isinstance(layouts, dict):
+        raise SystemExit(f"[open.layouts] must be a table in {config_path}")
+
+    result: dict[str, OpenLayout] = {}
+    for layout_name, raw_layout in layouts.items():
+        if not isinstance(raw_layout, dict):
+            raise SystemExit(f"open.layouts.{layout_name} must be a table in {config_path}")
+
+        raw_command = raw_layout.get("command")
+        if not isinstance(raw_command, list) or not raw_command or not all(isinstance(part, str) for part in raw_command):
+            raise SystemExit(f"open.layouts.{layout_name}.command must be a non-empty string array in {config_path}")
+
+        raw_print_path = raw_layout.get("print_path")
+        if raw_print_path is not None and not isinstance(raw_print_path, bool):
+            raise SystemExit(f"open.layouts.{layout_name}.print_path must be a boolean in {config_path}")
+
+        result[layout_name] = OpenLayout(command=tuple(raw_command), print_path=raw_print_path)
+    return result

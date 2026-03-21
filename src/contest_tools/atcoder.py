@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import html
+import os
 import re
 from html.parser import HTMLParser
+from http.cookiejar import LWPCookieJar, LoadError
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener as urllib_build_opener
 
 from bs4 import BeautifulSoup
 from markdownify import markdownify as md
@@ -81,16 +84,48 @@ def _extract_contest_title(page_title: str, contest_id: str) -> str:
     return contest_id
 
 
-def _fetch_text(url: str) -> str:
+def _default_cookie_path() -> Path | None:
+    env = os.environ.get("CONTEST_TOOLS_COOKIE_PATH")
+    if env:
+        return Path(env).expanduser()
+
+    try:
+        from onlinejudge_command import utils as oj_utils
+    except Exception:
+        return None
+    return Path(oj_utils.default_cookie_path)
+
+
+def _resolve_cookie_path(cookie_path: Path | None = None) -> Path | None:
+    if cookie_path is not None:
+        return cookie_path
+    return _default_cookie_path()
+
+
+def _build_url_opener(cookie_path: Path | None = None):
+    resolved = _resolve_cookie_path(cookie_path)
+    if resolved is None or not resolved.is_file():
+        return urllib_build_opener()
+
+    cookie_jar = LWPCookieJar(str(resolved))
+    try:
+        cookie_jar.load(ignore_discard=True, ignore_expires=True)
+    except (OSError, LoadError):
+        return urllib_build_opener()
+    return urllib_build_opener(HTTPCookieProcessor(cookie_jar))
+
+
+def _fetch_text(url: str, *, cookie_path: Path | None = None) -> str:
     request = Request(
         url,
         headers={
             "User-Agent": "contest-tools/0.1 (+https://github.com/toyuzuko/contest-tools)",
         },
     )
+    opener = _build_url_opener(cookie_path)
 
     try:
-        with urlopen(request, timeout=10) as response:
+        with opener.open(request, timeout=10) as response:
             return response.read().decode("utf-8")
     except HTTPError as exc:
         raise SystemExit(f"failed to fetch page: HTTP {exc.code} for {url}") from exc
@@ -103,8 +138,8 @@ def _cleanup_markdown(markdown: str) -> str:
     return markdown.strip() + "\n"
 
 
-def fetch_task_statements(task_url: str) -> dict[str, str]:
-    body = _fetch_text(task_url)
+def fetch_task_statements(task_url: str, *, cookie_path: Path | None = None) -> dict[str, str]:
+    body = _fetch_text(task_url, cookie_path=cookie_path)
     soup = BeautifulSoup(body, "html.parser")
 
     statements: dict[str, str] = {}
@@ -117,10 +152,10 @@ def fetch_task_statements(task_url: str) -> dict[str, str]:
     return statements
 
 
-def fetch_contest_metadata(contest_id: str) -> tuple[dict, list[dict]]:
+def fetch_contest_metadata(contest_id: str, *, cookie_path: Path | None = None) -> tuple[dict, list[dict]]:
     contest_id = contest_id.lower()
     tasks_url = f"https://atcoder.jp/contests/{contest_id}/tasks?lang=en"
-    body = _fetch_text(tasks_url)
+    body = _fetch_text(tasks_url, cookie_path=cookie_path)
 
     parser = _TasksPageParser(contest_id)
     parser.feed(body)

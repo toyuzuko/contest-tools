@@ -8,6 +8,7 @@ from pathlib import Path
 
 ARCHIVE_DIR_NAME = ".ct-main"
 INDEX_FILE_NAME = "index.json"
+ARCHIVE_ID_RE = re.compile(r"^\d{8}-\d{6}(?:-\d+)?$")
 
 
 def archive_dir(task_dir: Path) -> Path:
@@ -35,11 +36,31 @@ def make_archive_id() -> str:
     return datetime.now().astimezone().strftime("%Y%m%d-%H%M%S")
 
 
+def is_archive_id_like(value: str) -> bool:
+    return bool(ARCHIVE_ID_RE.fullmatch(value))
+
+
 def slugify_name(name: str | None) -> str:
     if name is None:
         return ""
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", name.strip()).strip("-")
     return slug.lower()
+
+
+def validate_archive_name(task_dir: Path, name: str | None) -> str | None:
+    if name is None:
+        return None
+
+    normalized = name.strip()
+    if not normalized:
+        return None
+    if is_archive_id_like(normalized):
+        raise SystemExit(f"saved name must not look like an archive id: {normalized}")
+
+    existing_names = {entry.get("name") for entry in load_archive_index(task_dir) if entry.get("name")}
+    if normalized in existing_names:
+        raise SystemExit(f"saved name already exists: {normalized}")
+    return normalized
 
 
 def ensure_unique_archive_id(task_dir: Path, base_id: str) -> str:
@@ -65,8 +86,9 @@ def save_main_version(task_dir: Path, source_path: Path, *, name: str | None = N
     if not source_path.is_file():
         raise SystemExit(f"script not found: {source_path}")
 
+    validated_name = validate_archive_name(task_dir, name)
     archive_id = ensure_unique_archive_id(task_dir, make_archive_id())
-    filename = build_archive_filename(archive_id, name)
+    filename = build_archive_filename(archive_id, validated_name)
     directory = archive_dir(task_dir)
     directory.mkdir(exist_ok=True)
     archived_path = directory / filename
@@ -75,7 +97,7 @@ def save_main_version(task_dir: Path, source_path: Path, *, name: str | None = N
     entries = load_archive_index(task_dir)
     entry = {
         "id": archive_id,
-        "name": name or "",
+        "name": validated_name or "",
         "file": archived_path.name,
         "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
@@ -93,20 +115,65 @@ def resolve_main_version(task_dir: Path, selector: str) -> dict[str, str]:
     if by_id:
         return by_id[-1]
 
-    by_prefix = [entry for entry in entries if entry["id"].startswith(selector)]
-    if len(by_prefix) == 1:
-        return by_prefix[0]
-    if len(by_prefix) > 1:
-        raise SystemExit(f"ambiguous version selector: {selector}")
-
     by_name = [entry for entry in entries if entry.get("name") == selector]
     if len(by_name) == 1:
         return by_name[0]
     if len(by_name) > 1:
         raise SystemExit(f"ambiguous saved name: {selector}")
 
+    by_prefix = [entry for entry in entries if entry["id"].startswith(selector)]
+    if len(by_prefix) == 1:
+        return by_prefix[0]
+    if len(by_prefix) > 1:
+        raise SystemExit(f"ambiguous version selector: {selector}")
+
     raise SystemExit(f"saved main.py version not found: {selector}")
 
 
 def archived_file_path(task_dir: Path, entry: dict[str, str]) -> Path:
     return archive_dir(task_dir) / entry["file"]
+
+
+def delete_main_version(task_dir: Path, selector: str) -> dict[str, str]:
+    entries = load_archive_index(task_dir)
+    selected = resolve_main_version(task_dir, selector)
+    remaining = [entry for entry in entries if entry["id"] != selected["id"]]
+
+    archived_path = archived_file_path(task_dir, selected)
+    if archived_path.exists():
+        archived_path.unlink()
+
+    if remaining:
+        write_archive_index(task_dir, remaining)
+    else:
+        index_path = archive_index_path(task_dir)
+        if index_path.exists():
+            index_path.unlink()
+        directory = archive_dir(task_dir)
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    return selected
+
+
+def purge_main_versions(task_dir: Path) -> int:
+    entries = load_archive_index(task_dir)
+    if not entries:
+        return 0
+
+    for entry in entries:
+        archived_path = archived_file_path(task_dir, entry)
+        if archived_path.exists():
+            archived_path.unlink()
+
+    index_path = archive_index_path(task_dir)
+    if index_path.exists():
+        index_path.unlink()
+
+    directory = archive_dir(task_dir)
+    try:
+        directory.rmdir()
+    except OSError:
+        pass
+    return len(entries)
