@@ -8,13 +8,16 @@ version = "0.1.0"
 description = "Python-first contest workflow tools for a local competitive programming workspace."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
-dependencies = ["autoflake", "black", "cplib", "isort", "online-judge-tools"]
+dependencies = ["autoflake", "beautifulsoup4", "black", "cplib", "isort", "markdownify", "online-judge-tools"]
 
 [project.scripts]
 ct = "contest_tools.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+contest_tools = ["assets/default/*.py"]
 
 [tool.uv.sources]
 cplib = { path = "../cplib", editable = true }

@@ -105,22 +105,48 @@ def normalize_label(label: str) -> str:
 
 
 def build_generated_metadata(contest_id: str, labels: list[str]) -> dict:
-    return {
-        "contest": {
-            "id": contest_id,
-            "source": "contest-tools",
+    return build_project_metadata({"id": contest_id}, [build_task_entry(contest_id, label, label) for label in labels])
+
+
+def build_task_entry(
+    contest_id: str,
+    label: str,
+    path: str,
+    *,
+    task_id: str | None = None,
+    title: str | None = None,
+    url: str | None = None,
+) -> dict:
+    entry = {
+        "label": normalize_label(label),
+        "directory": {
+            "path": path,
+            "testdir": "test",
+            "submit": "main.py",
         },
-        "tasks": [
-            {
-                "label": label,
-                "directory": {
-                    "path": label,
-                    "testdir": "test",
-                    "submit": "main.py",
-                },
-            }
-            for label in labels
-        ],
+    }
+    if task_id is not None:
+        entry["id"] = task_id
+    if title is not None:
+        entry["title"] = title
+    entry["url"] = url or infer_standard_task_url(contest_id, label)
+    return entry
+
+
+def build_project_metadata(contest: dict, tasks: list[dict]) -> dict:
+    contest_metadata = {
+        "id": contest["id"],
+        "source": "contest-tools",
+    }
+    title = contest.get("title")
+    if isinstance(title, str) and title:
+        contest_metadata["title"] = title
+    url = contest.get("url")
+    if isinstance(url, str) and url:
+        contest_metadata["url"] = url
+    return {
+        "contest": contest_metadata,
+        "tasks": tasks,
     }
 
 

@@ -8,8 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from contest_tools import templates
+from contest_tools.atcoder import fetch_contest_metadata, fetch_task_statements
+from contest_tools.templates import load_template_bundle
 from contest_tools.workspace import (
+    build_project_metadata,
+    build_task_entry,
     discover_task_mapping,
     normalize_label,
     require_contest_dir,
@@ -18,13 +21,14 @@ from contest_tools.workspace import (
     require_workspace_root,
     resolve_task_url,
     upsert_project_metadata,
+    write_json,
 )
 
 CPLIB_IMPORT_RE = re.compile(r"from cplib\.[^\s]*\.[^\s]* import")
 
 
-def write_file_if_missing(path: Path, content: str, *, executable: bool = False) -> None:
-    if path.exists():
+def write_file(path: Path, content: str, *, executable: bool = False, overwrite: bool = False) -> None:
+    if path.exists() and not overwrite:
         return
     path.write_text(content, encoding="utf-8")
     if executable:
@@ -34,6 +38,10 @@ def write_file_if_missing(path: Path, content: str, *, executable: bool = False)
 def run_checked(cmd: list[str], *, cwd: Path | None = None) -> None:
     print("Running:", " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
+
+
+def run_oj_command(args: list[str], *, cwd: Path | None = None) -> None:
+    run_checked([sys.executable, "-m", "onlinejudge_command.main", *args], cwd=cwd)
 
 
 def has_cplib_imports(path: Path) -> bool:
@@ -77,31 +85,72 @@ def copy_to_clipboard(path: Path) -> None:
     print(f"Copied {path.name} to clipboard")
 
 
-def ensure_task_scaffold(task_dir: Path, *, include_test_templates: bool) -> None:
-    task_dir.mkdir(exist_ok=True)
+def ensure_task_scaffold(task_dir: Path, *, main_template: str) -> None:
+    task_dir.mkdir(parents=True, exist_ok=True)
     (task_dir / "test").mkdir(exist_ok=True)
-    write_file_if_missing(task_dir / "main.py", templates.MAIN_TEMPLATE, executable=True)
-    if include_test_templates:
-        write_file_if_missing(task_dir / "generator.py", templates.GENERATOR_TEMPLATE)
-        write_file_if_missing(task_dir / "judge.py", templates.JUDGE_TEMPLATE)
-        write_file_if_missing(task_dir / "naive.py", templates.NAIVE_TEMPLATE)
-        write_file_if_missing(task_dir / "tester.py", templates.TESTER_TEMPLATE, executable=True)
+    write_file(task_dir / "main.py", main_template, executable=True)
+
+
+def ensure_random_test_templates(task_dir: Path, *, workspace_root: Path, overwrite: bool = False) -> None:
+    templates = load_template_bundle(workspace_root)
+    write_file(task_dir / "generator.py", templates.read("generator"), overwrite=overwrite)
+    write_file(task_dir / "judge.py", templates.read("judge"), overwrite=overwrite)
+    write_file(task_dir / "naive.py", templates.read("naive"), overwrite=overwrite)
+    write_file(task_dir / "tester.py", templates.read("tester"), executable=True, overwrite=overwrite)
+
+
+def write_problem_statements(task_dir: Path, task_url: str) -> None:
+    statements = fetch_task_statements(task_url)
+    write_file(task_dir / "problem.ja.md", statements["ja"])
+    write_file(task_dir / "problem.en.md", statements["en"])
+
+
+def download_task_samples(url: str, task_dir: Path) -> None:
+    run_oj_command(["download", url, "-d", "test"], cwd=task_dir)
 
 
 def command_new(args: argparse.Namespace) -> int:
     workspace_root = require_workspace_root(Path.cwd(), args.workspace)
+    templates = load_template_bundle(workspace_root)
     contest_id = args.contest_id
-    labels = parse_task_labels(args.tasks, contest_id)
+    contest, fetched_tasks = fetch_contest_metadata(contest_id)
+    fetched_by_label = {normalize_label(task["label"]): task for task in fetched_tasks}
+    labels = parse_task_labels(args.tasks, contest_id) if args.tasks is not None else [task["label"] for task in fetched_tasks]
     contest_dir = workspace_root / "contests" / contest_id
     contest_dir.mkdir(parents=True, exist_ok=True)
-    created: dict[str, str] = {}
+    task_entries: list[dict] = []
+    created_tasks: list[tuple[Path, str]] = []
 
     for label in labels:
+        normalized = normalize_label(label)
         task_dir = contest_dir / label
-        ensure_task_scaffold(task_dir, include_test_templates=not args.no_test_templates)
-        created[normalize_label(label)] = label
+        ensure_task_scaffold(task_dir, main_template=templates.read("main"))
+        if args.random_test_templates:
+            ensure_random_test_templates(task_dir, workspace_root=workspace_root)
+        fetched = fetched_by_label.get(normalized)
+        task_entries.append(
+            build_task_entry(
+                contest_id,
+                normalized,
+                label,
+                task_id=None if fetched is None else fetched["id"],
+                title=None if fetched is None else fetched["title"],
+                url=None if fetched is None else fetched["url"],
+            )
+        )
+        created_tasks.append((task_dir, task_entries[-1]["url"]))
 
-    metadata_path = upsert_project_metadata(contest_dir, created)
+    metadata_path = contest_dir / "contest.cp.json"
+    metadata = build_project_metadata(contest, task_entries)
+    write_json(metadata_path, metadata)
+
+    if args.statements:
+        for task_dir, task_url in created_tasks:
+            write_problem_statements(task_dir, task_url)
+
+    if args.tests:
+        for task_dir, task_url in created_tasks:
+            download_task_samples(task_url, task_dir)
 
     print(f"Created scaffold for {contest_id} in {contest_dir}")
     print(f"Updated metadata: {metadata_path.name}")
@@ -110,6 +159,8 @@ def command_new(args: argparse.Namespace) -> int:
 
 def command_add(args: argparse.Namespace) -> int:
     contest_dir = require_contest_dir(Path.cwd(), args.contest_dir)
+    workspace_root = require_workspace_root(contest_dir, None)
+    templates = load_template_bundle(workspace_root)
     mapping = discover_task_mapping(contest_dir)
     additions: dict[str, str] = {}
 
@@ -117,14 +168,48 @@ def command_add(args: argparse.Namespace) -> int:
         label = normalize_label(raw_label)
         relative = mapping.get(label, label)
         task_dir = contest_dir / relative
-        ensure_task_scaffold(task_dir, include_test_templates=not args.no_test_templates)
+        ensure_task_scaffold(task_dir, main_template=templates.read("main"))
+        if args.random_test_templates:
+            ensure_random_test_templates(task_dir, workspace_root=workspace_root)
         additions[label] = relative
 
     metadata_path = upsert_project_metadata(contest_dir, additions)
+    if args.tests:
+        for relative in additions.values():
+            task_dir = contest_dir / relative
+            download_task_samples(resolve_task_url(contest_dir, task_dir), task_dir)
     labels = ", ".join(args.labels)
     print(f"Ensured tasks {labels} in {contest_dir}")
     print(f"Updated metadata: {metadata_path.name}")
     return 0
+
+
+def command_random_init(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    workspace_root = require_workspace_root(task_dir, None)
+    ensure_random_test_templates(task_dir, workspace_root=workspace_root, overwrite=args.force)
+    print(f"Ensured random-test templates in {task_dir}")
+    return 0
+
+
+def command_random_test(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    tester_name = args.script or "tester.py"
+    tester_path = (task_dir / tester_name).resolve()
+    if not tester_path.is_file():
+        raise SystemExit(f"random test runner not found: {tester_path}; run `ct random init` first")
+    run_checked([sys.executable, tester_path.name], cwd=tester_path.parent)
+    return 0
+
+
+def command_random(args: argparse.Namespace) -> int:
+    if args.action in (None, "init"):
+        if args.script is not None:
+            raise SystemExit("`ct random init` does not accept a script argument")
+        return command_random_init(args)
+    if args.action == "test":
+        return command_random_test(args)
+    raise SystemExit(f"unknown random action: {args.action}")
 
 
 def command_open(args: argparse.Namespace) -> int:
@@ -179,7 +264,9 @@ def command_test(args: argparse.Namespace) -> int:
         script_to_test = output_path
 
     cmd = [
-        "oj",
+        sys.executable,
+        "-m",
+        "onlinejudge_command.main",
         "t",
         "-c",
         f"{sys.executable} {script_to_test.name}",
@@ -216,7 +303,7 @@ def command_submit(args: argparse.Namespace) -> int:
 
     url = args.url or resolve_task_url(contest_dir, task_dir)
 
-    cmd = ["oj", "submit"]
+    cmd = [sys.executable, "-m", "onlinejudge_command.main", "submit"]
     if args.language is not None:
         cmd.extend(["--language", args.language])
     if args.guess:
@@ -255,14 +342,24 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("contest_id")
     new_parser.add_argument("--workspace")
     new_parser.add_argument("--tasks", help="comma-separated task labels")
-    new_parser.add_argument("--no-test-templates", action="store_true")
+    new_parser.add_argument("--statements", action=argparse.BooleanOptionalAction, default=True)
+    new_parser.add_argument("--tests", action=argparse.BooleanOptionalAction, default=True)
+    new_parser.add_argument("--random-test-templates", action=argparse.BooleanOptionalAction, default=False)
     new_parser.set_defaults(func=command_new)
 
     add_parser = subparsers.add_parser("add", help="add task scaffolds inside an existing contest")
     add_parser.add_argument("labels", nargs="+")
     add_parser.add_argument("--contest-dir")
-    add_parser.add_argument("--no-test-templates", action="store_true")
+    add_parser.add_argument("--tests", action=argparse.BooleanOptionalAction, default=True)
+    add_parser.add_argument("--random-test-templates", action=argparse.BooleanOptionalAction, default=False)
     add_parser.set_defaults(func=command_add)
+
+    random_parser = subparsers.add_parser("random", help="initialize or run random-test helpers")
+    random_parser.add_argument("action", nargs="?", choices=["init", "test"], default="init")
+    random_parser.add_argument("script", nargs="?")
+    random_parser.add_argument("--task-dir")
+    random_parser.add_argument("--force", action="store_true")
+    random_parser.set_defaults(func=command_random)
 
     open_parser = subparsers.add_parser("open", help="print the path to a task directory or file")
     open_parser.add_argument("label")
