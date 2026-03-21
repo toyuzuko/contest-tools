@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contest-tools"
+version = "0.1.0"
+description = "Python-first contest workflow tools for a local competitive programming workspace."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = ["autoflake", "black", "cplib", "isort", "online-judge-tools"]
+
+[project.scripts]
+ct = "contest_tools.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.uv.sources]
+cplib = { path = "../cplib", editable = true }
+online-judge-tools = { path = "../online-judge-tools", editable = true }

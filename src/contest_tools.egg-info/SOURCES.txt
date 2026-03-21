@@ -1,0 +1,12 @@
+README.md
+pyproject.toml
+src/contest_tools/__init__.py
+src/contest_tools/cli.py
+src/contest_tools/templates.py
+src/contest_tools/workspace.py
+src/contest_tools.egg-info/PKG-INFO
+src/contest_tools.egg-info/SOURCES.txt
+src/contest_tools.egg-info/dependency_links.txt
+src/contest_tools.egg-info/entry_points.txt
+src/contest_tools.egg-info/requires.txt
+src/contest_tools.egg-info/top_level.txt
