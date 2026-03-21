@@ -35,6 +35,7 @@
 - `ct new` fetches contest metadata, creates task directories, downloads samples, and writes `problem.ja.md` / `problem.en.md`.
 - `ct add` adds task scaffolds inside an existing contest and can also fetch statements and samples.
 - `ct fetch` refreshes statements and/or samples for a task or contest.
+- `ct main` manages saved `main.py` implementations for retrying or revisiting problems later.
 - `ct random init` expands random-test helpers only when requested.
 - `ct random test` runs `tester.py` and may override tester settings from the CLI.
 - `ct test` and `ct submit` expand `cplib` imports before use when needed.

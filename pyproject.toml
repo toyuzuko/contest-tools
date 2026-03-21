@@ -13,6 +13,9 @@ dependencies = ["autoflake", "beautifulsoup4", "black", "cplib", "isort", "markd
 [project.scripts]
 ct = "contest_tools.cli:main"
 
+[dependency-groups]
+dev = ["pytest>=8.0.0"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

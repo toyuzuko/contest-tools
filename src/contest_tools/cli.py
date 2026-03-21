@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 
 from contest_tools.atcoder import fetch_contest_metadata, fetch_task_statements
-from contest_tools.templates import load_template_bundle
+from contest_tools.main_versions import archived_file_path, load_archive_index, resolve_main_version, save_main_version
+from contest_tools.templates import load_submit_defaults, load_template_bundle
 from contest_tools.workspace import (
     build_project_metadata,
     build_task_entry,
@@ -44,8 +45,20 @@ def run_checked(cmd: list[str], *, cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
+def run_passthrough(cmd: list[str], *, cwd: Path | None = None) -> int:
+    print("Running:", " ".join(cmd))
+    completed = subprocess.run(cmd, cwd=cwd, check=False)
+    return completed.returncode
+
+
 def run_oj_command(args: list[str], *, cwd: Path | None = None) -> None:
     run_checked([sys.executable, "-m", "onlinejudge_command.main", *args], cwd=cwd)
+
+
+def get_default_oj_cookie_path() -> Path:
+    from onlinejudge_command import utils as oj_utils
+
+    return Path(oj_utils.default_cookie_path)
 
 
 def has_cplib_imports(path: Path) -> bool:
@@ -87,6 +100,13 @@ def copy_to_clipboard(path: Path) -> None:
         print(f"Warning: failed to copy {path.name} to clipboard")
         return
     print(f"Copied {path.name} to clipboard")
+
+
+def run_optional_launcher(args: list[str], *, tool_name: str) -> None:
+    executable = shutil.which(args[0])
+    if executable is None:
+        raise SystemExit(f"{tool_name} launcher not found: {args[0]}")
+    run_checked([executable, *args[1:]])
 
 
 def _task_url_pairs_from_labels(contest_dir: Path, labels: list[str]) -> list[tuple[Path, str]]:
@@ -353,6 +373,52 @@ def command_doctor(_: argparse.Namespace) -> int:
     return 0 if all(critical_failures) else 1
 
 
+def command_auth_check(args: argparse.Namespace) -> int:
+    return run_passthrough(
+        [
+            sys.executable,
+            "-m",
+            "onlinejudge_command.main",
+            "login",
+            args.url,
+            "--check",
+        ]
+    )
+
+
+def command_auth_login(args: argparse.Namespace) -> int:
+    run_checked(
+        [
+            sys.executable,
+            "-m",
+            "onlinejudge_command.main",
+            "login",
+            args.url,
+            "--use-browser",
+            args.use_browser,
+        ]
+    )
+    return 0
+
+
+def command_auth_import_cookie(args: argparse.Namespace) -> int:
+    executable = shutil.which("aclogin")
+    if executable is None:
+        raise SystemExit("aclogin is not installed; install it first or use `ct auth login`")
+
+    cookie_path = Path(args.cookie_path).expanduser() if args.cookie_path is not None else get_default_oj_cookie_path()
+    run_checked(
+        [
+            executable,
+            "--tools",
+            "oj",
+            "--oj-cookie-path",
+            str(cookie_path),
+        ]
+    )
+    return 0
+
+
 def command_open(args: argparse.Namespace) -> int:
     contest_dir = require_contest_dir(Path.cwd(), args.contest_dir)
     mapping = discover_task_mapping(contest_dir)
@@ -363,7 +429,74 @@ def command_open(args: argparse.Namespace) -> int:
         target = target / args.file
     if not target.exists():
         raise SystemExit(f"path not found: {target}")
-    print(target)
+
+    if args.print_path:
+        print(target)
+
+    if args.reveal:
+        run_optional_launcher(["open", "-R", str(target)], tool_name="Finder reveal")
+
+    if args.open_target:
+        run_optional_launcher(["open", str(target)], tool_name="open")
+
+    if args.code:
+        run_optional_launcher(["code", str(target)], tool_name="VS Code")
+
+    return 0
+
+
+def command_main_save(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    script_path = (task_dir / args.script).resolve()
+    entry = save_main_version(task_dir, script_path, name=args.name)
+    print(f"Saved {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
+    return 0
+
+
+def command_main_new(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    script_path = (task_dir / args.script).resolve()
+    workspace_root = require_workspace_root(task_dir, None)
+    templates = load_template_bundle(workspace_root)
+
+    if script_path.exists():
+        entry = save_main_version(task_dir, script_path, name=args.name)
+        print(f"Archived {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
+
+    script_path.write_text(templates.read("main"), encoding="utf-8")
+    script_path.chmod(0o755)
+    print(f"Created fresh {script_path.name}")
+    return 0
+
+
+def command_main_list(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    entries = load_archive_index(task_dir)
+    script_path = task_dir / args.script
+    if script_path.exists():
+        print(f"current\t-\t-\t{script_path}")
+    if not entries:
+        print("saved\t-\t-\t(no saved versions)")
+        return 0
+
+    for entry in entries:
+        name = entry.get("name") or "-"
+        print(f"saved\t{entry['id']}\t{name}\t{archived_file_path(task_dir, entry)}")
+    return 0
+
+
+def command_main_use(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    script_path = (task_dir / args.script).resolve()
+    selected = resolve_main_version(task_dir, args.selector)
+
+    if script_path.exists():
+        entry = save_main_version(task_dir, script_path, name=args.save_as)
+        print(f"Archived current {script_path.name} as {entry['id']} ({entry['name'] or 'unnamed'})")
+
+    shutil.copyfile(archived_file_path(task_dir, selected), script_path)
+    script_path.chmod(0o755)
+    print(f"Switched {script_path.name} to {selected['id']} ({selected.get('name') or 'unnamed'})")
     return 0
 
 
@@ -388,6 +521,37 @@ def command_expand(args: argparse.Namespace) -> int:
     if args.copy:
         copy_to_clipboard(output_path)
     return 0
+
+
+def build_submit_args_from_test(args: argparse.Namespace, *, task_dir: Path, script_name: str) -> argparse.Namespace:
+    return argparse.Namespace(
+        script=script_name,
+        task_dir=str(task_dir),
+        url=args.submit_url,
+        output=args.output,
+        language=args.submit_language,
+        python_version=args.submit_python_version,
+        python_interpreter=args.submit_python_interpreter,
+        wait=args.submit_wait,
+        open=args.submit_open,
+        yes=args.submit_yes,
+        guess=args.submit_guess,
+        dry_run=args.submit_dry_run,
+    )
+
+
+def resolve_submit_settings(task_dir: Path, args: argparse.Namespace) -> dict[str, object]:
+    workspace_root = require_workspace_root(task_dir, None)
+    defaults = load_submit_defaults(workspace_root)
+    return {
+        "language": args.language if args.language is not None else defaults.language,
+        "python_version": args.python_version if args.python_version is not None else (defaults.python_version or "auto"),
+        "python_interpreter": args.python_interpreter if args.python_interpreter is not None else (defaults.python_interpreter or "pypy"),
+        "wait": args.wait if args.wait is not None else (defaults.wait if defaults.wait is not None else 0.0),
+        "open": args.open if args.open is not None else (defaults.open if defaults.open is not None else False),
+        "yes": args.yes if args.yes is not None else (defaults.yes if defaults.yes is not None else True),
+        "guess": args.guess if args.guess is not None else (defaults.guess if defaults.guess is not None else True),
+    }
 
 
 def command_test(args: argparse.Namespace) -> int:
@@ -424,6 +588,10 @@ def command_test(args: argparse.Namespace) -> int:
         copy_to_clipboard(script_to_test)
     if generated_submit:
         print(f"Tested expanded artifact: {script_to_test.name}")
+    if args.submit:
+        print("All sample tests passed; invoking submit flow")
+        submit_args = build_submit_args_from_test(args, task_dir=script_to_test.parent, script_name=script_to_test.name)
+        command_submit(submit_args)
     return 0
 
 
@@ -443,22 +611,23 @@ def command_submit(args: argparse.Namespace) -> int:
         submit_path = output_path.resolve()
 
     url = args.url or resolve_task_url(contest_dir, task_dir)
+    settings = resolve_submit_settings(task_dir, args)
 
     cmd = [sys.executable, "-m", "onlinejudge_command.main", "submit"]
-    if args.language is not None:
-        cmd.extend(["--language", args.language])
-    if args.guess:
+    if settings["language"] is not None:
+        cmd.extend(["--language", str(settings["language"])])
+    if settings["guess"]:
         cmd.append("--guess")
     else:
         cmd.append("--no-guess")
-    cmd.extend(["--guess-python-version", args.python_version])
-    cmd.extend(["--guess-python-interpreter", args.python_interpreter])
-    cmd.extend(["--wait", str(args.wait)])
-    if args.open:
+    cmd.extend(["--guess-python-version", str(settings["python_version"])])
+    cmd.extend(["--guess-python-interpreter", str(settings["python_interpreter"])])
+    cmd.extend(["--wait", str(settings["wait"])])
+    if settings["open"]:
         cmd.append("--open")
     else:
         cmd.append("--no-open")
-    if args.yes:
+    if settings["yes"]:
         cmd.append("--yes")
     cmd.extend([url, submit_path.name])
 
@@ -518,10 +687,57 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser = subparsers.add_parser("doctor", help="check local contest-tools environment")
     doctor_parser.set_defaults(func=command_doctor)
 
+    auth_parser = subparsers.add_parser("auth", help="check or refresh AtCoder login state for oj")
+    auth_subparsers = auth_parser.add_subparsers(dest="auth_command", required=True)
+
+    auth_check_parser = auth_subparsers.add_parser("check", help="check whether oj can access AtCoder with the current cookie")
+    auth_check_parser.add_argument("--url", default="https://atcoder.jp/")
+    auth_check_parser.set_defaults(func=command_auth_check)
+
+    auth_login_parser = auth_subparsers.add_parser("login", help="run oj login for AtCoder")
+    auth_login_parser.add_argument("--url", default="https://atcoder.jp/")
+    auth_login_parser.add_argument("--use-browser", choices=("always", "auto", "never"), default="always")
+    auth_login_parser.set_defaults(func=command_auth_login)
+
+    auth_import_cookie_parser = auth_subparsers.add_parser("import-cookie", help="import REVEL_SESSION into oj cookie.jar via aclogin")
+    auth_import_cookie_parser.add_argument("--cookie-path")
+    auth_import_cookie_parser.set_defaults(func=command_auth_import_cookie)
+
+    main_parser = subparsers.add_parser("main", help="save, list, and switch main.py implementations")
+    main_subparsers = main_parser.add_subparsers(dest="main_command", required=True)
+
+    main_save_parser = main_subparsers.add_parser("save", help="save the current main.py without replacing it")
+    main_save_parser.add_argument("name", nargs="?")
+    main_save_parser.add_argument("--task-dir")
+    main_save_parser.add_argument("--script", default="main.py")
+    main_save_parser.set_defaults(func=command_main_save)
+
+    main_new_parser = main_subparsers.add_parser("new", help="archive the current main.py and create a fresh one")
+    main_new_parser.add_argument("name", nargs="?")
+    main_new_parser.add_argument("--task-dir")
+    main_new_parser.add_argument("--script", default="main.py")
+    main_new_parser.set_defaults(func=command_main_new)
+
+    main_list_parser = main_subparsers.add_parser("list", help="list saved main.py implementations")
+    main_list_parser.add_argument("--task-dir")
+    main_list_parser.add_argument("--script", default="main.py")
+    main_list_parser.set_defaults(func=command_main_list)
+
+    main_use_parser = main_subparsers.add_parser("use", help="switch main.py to a saved implementation")
+    main_use_parser.add_argument("selector")
+    main_use_parser.add_argument("--save-as")
+    main_use_parser.add_argument("--task-dir")
+    main_use_parser.add_argument("--script", default="main.py")
+    main_use_parser.set_defaults(func=command_main_use)
+
     open_parser = subparsers.add_parser("open", help="print the path to a task directory or file")
     open_parser.add_argument("label")
     open_parser.add_argument("--contest-dir")
     open_parser.add_argument("--file")
+    open_parser.add_argument("--print-path", action=argparse.BooleanOptionalAction, default=True)
+    open_parser.add_argument("--open", dest="open_target", action=argparse.BooleanOptionalAction, default=False)
+    open_parser.add_argument("--reveal", action=argparse.BooleanOptionalAction, default=False)
+    open_parser.add_argument("--code", action=argparse.BooleanOptionalAction, default=False)
     open_parser.set_defaults(func=command_open)
 
     expand_parser = subparsers.add_parser("expand", help="expand cplib imports for submission")
@@ -536,6 +752,16 @@ def build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument("-t", "--timeout", type=float, default=2.0)
     test_parser.add_argument("--output", default="submit.py")
     test_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
+    test_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
+    test_parser.add_argument("--submit-url")
+    test_parser.add_argument("--submit-language")
+    test_parser.add_argument("--submit-python-version", choices=["2", "3", "auto", "all"])
+    test_parser.add_argument("--submit-python-interpreter", choices=["cpython", "pypy", "all"])
+    test_parser.add_argument("--submit-wait", type=float)
+    test_parser.add_argument("--submit-open", action=argparse.BooleanOptionalAction, default=None)
+    test_parser.add_argument("--submit-yes", action=argparse.BooleanOptionalAction, default=None)
+    test_parser.add_argument("--submit-guess", action=argparse.BooleanOptionalAction, default=None)
+    test_parser.add_argument("--submit-dry-run", action="store_true")
     test_parser.set_defaults(func=command_test)
 
     submit_parser = subparsers.add_parser("submit", help="submit the current task with oj")
@@ -544,12 +770,12 @@ def build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument("--url")
     submit_parser.add_argument("--output", default="submit.py")
     submit_parser.add_argument("--language")
-    submit_parser.add_argument("--python-version", choices=["2", "3", "auto", "all"], default="auto")
-    submit_parser.add_argument("--python-interpreter", choices=["cpython", "pypy", "all"], default="pypy")
-    submit_parser.add_argument("--wait", type=float, default=0.0)
-    submit_parser.add_argument("--open", action=argparse.BooleanOptionalAction, default=False)
-    submit_parser.add_argument("--yes", action=argparse.BooleanOptionalAction, default=True)
-    submit_parser.add_argument("--guess", action=argparse.BooleanOptionalAction, default=True)
+    submit_parser.add_argument("--python-version", choices=["2", "3", "auto", "all"])
+    submit_parser.add_argument("--python-interpreter", choices=["cpython", "pypy", "all"])
+    submit_parser.add_argument("--wait", type=float)
+    submit_parser.add_argument("--open", action=argparse.BooleanOptionalAction, default=None)
+    submit_parser.add_argument("--yes", action=argparse.BooleanOptionalAction, default=None)
+    submit_parser.add_argument("--guess", action=argparse.BooleanOptionalAction, default=None)
     submit_parser.add_argument("--dry-run", action="store_true")
     submit_parser.set_defaults(func=command_submit)
     return parser

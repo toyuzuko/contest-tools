@@ -40,17 +40,20 @@
 
 ## Convenience and Diagnostics
 - [x] Copy expanded code to the clipboard on macOS when useful.
-- [ ] Decide whether `ct open` should grow editor or browser integration.
+- [x] Add versioned `main.py` save / list / switch workflow for retry implementations.
+- [x] Add optional editor / opener integration to `ct open`.
 - [ ] Consider a lightweight `ct info` or `ct task-url` command if shell integration needs it.
 - [ ] Consider a `ct random clean` helper if temporary tester files become noisy.
 
 ## Submission
 - [x] Resolve submit URLs from `contest.cp.json` or `contest.acc.json`.
 - [x] Support `--dry-run` for submit command inspection.
+- [x] Add `ct auth check/login/import-cookie` helpers around the existing `oj` cookie flow.
+- [x] Support workspace-level submit defaults such as PyPy in `contest-tools.toml`.
 - [ ] Keep making non-contest submission failure modes clearer.
 - [ ] Decide whether language selection needs a stronger repository default than the current `oj`-based guessing.
 
 ## Maintenance
-- [ ] Add focused automated tests for metadata resolution and command behavior.
+- [x] Add focused automated tests for metadata resolution and command behavior.
 - [ ] Keep README examples synchronized with the implemented commands.
 - [ ] Keep `AGENTS.md` and this checklist aligned with real usage in `competitive-programming`.

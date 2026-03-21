@@ -38,18 +38,35 @@ class TemplateBundle:
         return _default_template_path(name).read_text(encoding="utf-8")
 
 
-def load_template_bundle(workspace_root: Path | None) -> TemplateBundle:
+@dataclass(frozen=True)
+class SubmitDefaults:
+    language: str | None = None
+    python_version: str | None = None
+    python_interpreter: str | None = None
+    wait: float | None = None
+    open: bool | None = None
+    yes: bool | None = None
+    guess: bool | None = None
+
+
+def _load_config(workspace_root: Path | None) -> tuple[dict, Path | None]:
     if workspace_root is None:
-        return TemplateBundle(workspace_root=None, overrides={})
+        return {}, None
 
     config_path = workspace_root / CONFIG_FILE_NAME
     if not config_path.is_file():
-        return TemplateBundle(workspace_root=workspace_root, overrides={})
+        return {}, config_path
 
     try:
-        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        return tomllib.loads(config_path.read_text(encoding="utf-8")), config_path
     except tomllib.TOMLDecodeError as exc:
         raise SystemExit(f"failed to parse {config_path}: {exc}") from exc
+
+
+def load_template_bundle(workspace_root: Path | None) -> TemplateBundle:
+    config, config_path = _load_config(workspace_root)
+    if workspace_root is None or config_path is None:
+        return TemplateBundle(workspace_root=workspace_root, overrides={})
 
     templates = config.get("templates", {})
     if not isinstance(templates, dict):
@@ -80,3 +97,47 @@ def load_template_bundle(workspace_root: Path | None) -> TemplateBundle:
             overrides[name] = candidate.resolve()
 
     return TemplateBundle(workspace_root=workspace_root, overrides=overrides)
+
+
+def load_submit_defaults(workspace_root: Path | None) -> SubmitDefaults:
+    config, config_path = _load_config(workspace_root)
+    if workspace_root is None or config_path is None:
+        return SubmitDefaults()
+
+    submit = config.get("submit", {})
+    if not isinstance(submit, dict):
+        raise SystemExit(f"[submit] must be a table in {config_path}")
+
+    def get_optional_str(key: str) -> str | None:
+        value = submit.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise SystemExit(f"submit.{key} must be a string in {config_path}")
+        return value
+
+    def get_optional_bool(key: str) -> bool | None:
+        value = submit.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            raise SystemExit(f"submit.{key} must be a boolean in {config_path}")
+        return value
+
+    def get_optional_float(key: str) -> float | None:
+        value = submit.get(key)
+        if value is None:
+            return None
+        if not isinstance(value, (int, float)):
+            raise SystemExit(f"submit.{key} must be a number in {config_path}")
+        return float(value)
+
+    return SubmitDefaults(
+        language=get_optional_str("language"),
+        python_version=get_optional_str("python_version"),
+        python_interpreter=get_optional_str("python_interpreter"),
+        wait=get_optional_float("wait"),
+        open=get_optional_bool("open"),
+        yes=get_optional_bool("yes"),
+        guess=get_optional_bool("guess"),
+    )
