@@ -1,0 +1,598 @@
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from contest_tools.templates import CONFIG_FILE_NAME
+from contest_tools.workspace import load_metadata
+
+EXECUTION_CONFIRMATION = "ALLOW-AI-CODEGEN"
+SUBMISSION_CONFIRMATION = "SUBMIT-AI-TO-ATCODER"
+
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+
+SYSTEM_PROMPT = """\
+You are writing a complete Python 3 solution for a competitive programming problem.
+Return only runnable Python code.
+Do not include markdown fences or prose.
+Do not read or write files.
+Do not access the network.
+Do not spawn subprocesses.
+The program must read from standard input and write to standard output.
+Do not import or use modules or APIs for filesystem, subprocess, or network access such as os, pathlib, shutil, subprocess, socket, urllib, requests, or http.
+"""
+
+_CODE_BLOCK_RE = re.compile(r"```(?:python)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_BANNED_IMPORT_PREFIXES = (
+    "aiohttp",
+    "ctypes",
+    "ftplib",
+    "http",
+    "importlib",
+    "os",
+    "pathlib",
+    "requests",
+    "shutil",
+    "socket",
+    "subprocess",
+    "tempfile",
+    "urllib",
+    "webbrowser",
+)
+_BANNED_CALL_NAMES = {"__import__", "breakpoint", "compile", "eval", "exec", "open"}
+_BANNED_ATTR_NAMES = {
+    "check_call",
+    "check_output",
+    "execv",
+    "execve",
+    "fdopen",
+    "mkdir",
+    "makedirs",
+    "popen",
+    "remove",
+    "rename",
+    "replace",
+    "request",
+    "run",
+    "rmdir",
+    "rmtree",
+    "system",
+    "unlink",
+    "urlopen",
+    "walk",
+}
+
+
+@dataclass(frozen=True)
+class ProviderDefaults:
+    base_url: str | None = None
+    model: str | None = None
+    api_key_env: str | None = None
+    think: bool | str | None = None
+
+
+@dataclass(frozen=True)
+class AIConfig:
+    default_provider: str | None = None
+    default_model: str | None = None
+    output: str = "ai.main.py"
+    max_attempts: int = 1
+    max_submission_attempts: int = 1
+    watch_interval: float = 2.0
+    submission_retry_verdicts: tuple[str, ...] = ("WA", "TLE", "RE")
+    request_timeout: float = 300.0
+    openai: ProviderDefaults = ProviderDefaults(base_url=DEFAULT_OPENAI_BASE_URL, api_key_env="OPENAI_API_KEY")
+    ollama: ProviderDefaults = ProviderDefaults(base_url=DEFAULT_OLLAMA_BASE_URL, api_key_env="OLLAMA_API_KEY", think=False)
+
+
+@dataclass(frozen=True)
+class AIPolicy:
+    submission: str = "unknown"
+    notes: str | None = None
+
+
+@dataclass(frozen=True)
+class AIResponse:
+    text: str
+    timed_out: bool = False
+
+
+def _resolve_provider_defaults(
+    raw: object,
+    *,
+    base_url: str | None,
+    api_key_env: str | None,
+    think: bool | str | None = None,
+) -> ProviderDefaults:
+    if raw is None:
+        return ProviderDefaults(base_url=base_url, api_key_env=api_key_env, think=think)
+    if not isinstance(raw, dict):
+        raise SystemExit("[ai.<provider>] must be a table in contest-tools.toml")
+
+    resolved_base_url = raw.get("base_url", base_url)
+    if resolved_base_url is not None and not isinstance(resolved_base_url, str):
+        raise SystemExit("ai provider base_url must be a string in contest-tools.toml")
+
+    resolved_model = raw.get("model")
+    if resolved_model is not None and not isinstance(resolved_model, str):
+        raise SystemExit("ai provider model must be a string in contest-tools.toml")
+
+    resolved_api_key_env = raw.get("api_key_env", api_key_env)
+    if resolved_api_key_env is not None and not isinstance(resolved_api_key_env, str):
+        raise SystemExit("ai provider api_key_env must be a string in contest-tools.toml")
+
+    resolved_think = raw.get("think", think)
+    if resolved_think is not None and not isinstance(resolved_think, (bool, str)):
+        raise SystemExit("ai provider think must be a boolean or string in contest-tools.toml")
+
+    return ProviderDefaults(
+        base_url=resolved_base_url,
+        model=resolved_model,
+        api_key_env=resolved_api_key_env,
+        think=resolved_think,
+    )
+
+
+def load_ai_config(workspace_root: Path | None) -> AIConfig:
+    if workspace_root is None:
+        return AIConfig()
+
+    config_path = workspace_root / CONFIG_FILE_NAME
+    if not config_path.is_file():
+        return AIConfig()
+
+    try:
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"failed to parse {config_path}: {exc}") from exc
+
+    ai = config.get("ai", {})
+    if not isinstance(ai, dict):
+        raise SystemExit(f"[ai] must be a table in {config_path}")
+
+    default_provider = ai.get("default_provider")
+    if default_provider is not None and not isinstance(default_provider, str):
+        raise SystemExit(f"ai.default_provider must be a string in {config_path}")
+
+    default_model = ai.get("default_model")
+    if default_model is not None and not isinstance(default_model, str):
+        raise SystemExit(f"ai.default_model must be a string in {config_path}")
+
+    output = ai.get("output", "ai.main.py")
+    if not isinstance(output, str):
+        raise SystemExit(f"ai.output must be a string in {config_path}")
+
+    max_attempts = ai.get("max_attempts", 1)
+    if not isinstance(max_attempts, int):
+        raise SystemExit(f"ai.max_attempts must be an integer in {config_path}")
+    if max_attempts < 1:
+        raise SystemExit(f"ai.max_attempts must be at least 1 in {config_path}")
+
+    max_submission_attempts = ai.get("max_submission_attempts", 1)
+    if not isinstance(max_submission_attempts, int):
+        raise SystemExit(f"ai.max_submission_attempts must be an integer in {config_path}")
+    if max_submission_attempts < 1:
+        raise SystemExit(f"ai.max_submission_attempts must be at least 1 in {config_path}")
+
+    watch_interval = ai.get("watch_interval", 2.0)
+    if not isinstance(watch_interval, (int, float)):
+        raise SystemExit(f"ai.watch_interval must be a number in {config_path}")
+
+    raw_verdicts = ai.get("submission_retry_verdicts", ["WA", "TLE", "RE"])
+    if not isinstance(raw_verdicts, list) or not all(isinstance(verdict, str) for verdict in raw_verdicts):
+        raise SystemExit(f"ai.submission_retry_verdicts must be a string array in {config_path}")
+    submission_retry_verdicts = tuple(verdict.strip().upper() for verdict in raw_verdicts if verdict.strip())
+    if not submission_retry_verdicts:
+        raise SystemExit(f"ai.submission_retry_verdicts must not be empty in {config_path}")
+
+    request_timeout = ai.get("request_timeout", 300.0)
+    if not isinstance(request_timeout, (int, float)):
+        raise SystemExit(f"ai.request_timeout must be a number in {config_path}")
+
+    return AIConfig(
+        default_provider=default_provider,
+        default_model=default_model,
+        output=output,
+        max_attempts=max_attempts,
+        max_submission_attempts=max_submission_attempts,
+        watch_interval=float(watch_interval),
+        submission_retry_verdicts=submission_retry_verdicts,
+        request_timeout=float(request_timeout),
+        openai=_resolve_provider_defaults(ai.get("openai"), base_url=DEFAULT_OPENAI_BASE_URL, api_key_env="OPENAI_API_KEY"),
+        ollama=_resolve_provider_defaults(
+            ai.get("ollama"),
+            base_url=DEFAULT_OLLAMA_BASE_URL,
+            api_key_env="OLLAMA_API_KEY",
+            think=False,
+        ),
+    )
+
+
+def load_ai_policy(contest_dir: Path) -> AIPolicy:
+    metadata, _source = load_metadata(contest_dir)
+    if metadata is None:
+        return AIPolicy()
+
+    raw_policy = metadata.get("ai_policy")
+    if raw_policy is None:
+        return AIPolicy()
+    if not isinstance(raw_policy, dict):
+        raise SystemExit("contest metadata ai_policy must be an object")
+
+    submission = raw_policy.get("submission", "unknown")
+    if not isinstance(submission, str):
+        raise SystemExit("contest metadata ai_policy.submission must be a string")
+    submission = submission.strip().lower()
+    if submission not in {"allowed", "forbidden", "unknown"}:
+        raise SystemExit(f"unsupported ai_policy.submission: {submission}")
+
+    notes = raw_policy.get("notes")
+    if notes is not None and not isinstance(notes, str):
+        raise SystemExit("contest metadata ai_policy.notes must be a string")
+    return AIPolicy(submission=submission, notes=notes)
+
+
+def require_ai_execution_flag(allow_ai: bool) -> None:
+    if not allow_ai:
+        raise SystemExit("`ct ai solve` requires --allow-ai because AI use is intentionally opt-in")
+
+
+def require_exact_confirmation(message: str, phrase: str, *, provided: str | None, option_name: str) -> None:
+    if provided == phrase:
+        return
+
+    print(message)
+    print(f"Type exactly: {phrase}")
+    try:
+        answer = input("> ").strip()
+    except EOFError as exc:
+        raise SystemExit(f"confirmation required; rerun interactively or pass {option_name} {phrase}") from exc
+
+    if answer != phrase:
+        raise SystemExit("confirmation mismatch")
+
+
+def build_execution_confirmation_message(*, contest_id: str, task_name: str, provider: str, model: str) -> str:
+    return "\n".join(
+        [
+            f"Contest: {contest_id}",
+            f"Task: {task_name}",
+            f"Provider: {provider}",
+            f"Model: {model}",
+            "This command will generate code with an AI model.",
+        ]
+    )
+
+
+def build_submission_confirmation_message(*, contest_id: str, task_name: str, policy: AIPolicy) -> str:
+    lines = [
+        f"Contest: {contest_id}",
+        f"Task: {task_name}",
+        f"AI submission policy from metadata: {policy.submission}",
+        "This command will submit AI-generated code to AtCoder.",
+        "If the contest does not allow AI use, your account may be penalized.",
+    ]
+    if policy.notes:
+        lines.append(f"Notes: {policy.notes}")
+    return "\n".join(lines)
+
+
+def resolve_provider_and_model(config: AIConfig, *, provider: str | None, model: str | None) -> tuple[str, str]:
+    resolved_provider = (provider or config.default_provider or "openai").strip().lower()
+    if resolved_provider not in {"openai", "ollama"}:
+        raise SystemExit(f"unsupported AI provider: {resolved_provider}")
+
+    if model is not None:
+        return resolved_provider, model
+
+    if config.default_model is not None:
+        return resolved_provider, config.default_model
+
+    provider_defaults = config.openai if resolved_provider == "openai" else config.ollama
+    if provider_defaults.model is not None:
+        return resolved_provider, provider_defaults.model
+
+    if resolved_provider == "openai":
+        return resolved_provider, DEFAULT_OPENAI_MODEL
+
+    raise SystemExit("model is required for ollama; pass --model or set ai.default_model / ai.ollama.model")
+
+
+def read_problem_statement(task_dir: Path) -> str:
+    for name in ("problem.en.md", "problem.ja.md"):
+        path = task_dir / name
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    raise SystemExit(f"problem statement not found in {task_dir}; run `ct fetch --statements` first")
+
+
+def collect_samples(task_dir: Path) -> list[tuple[str, str]]:
+    test_dir = task_dir / "test"
+    if not test_dir.is_dir():
+        return []
+
+    samples: list[tuple[str, str]] = []
+    for input_path in sorted(test_dir.glob("sample-*.in")):
+        output_path = input_path.with_suffix(".out")
+        if output_path.is_file():
+            samples.append(
+                (
+                    input_path.read_text(encoding="utf-8"),
+                    output_path.read_text(encoding="utf-8"),
+                )
+            )
+    return samples
+
+
+def build_problem_prompt(task_dir: Path) -> str:
+    statement = read_problem_statement(task_dir).strip()
+    samples = collect_samples(task_dir)
+
+    lines = [
+        "Solve the following competitive programming problem in Python 3.",
+        "The solution must be complete and efficient enough for contest submission.",
+        "",
+        "Problem statement:",
+        statement,
+    ]
+    if samples:
+        lines.extend(["", "Samples:"])
+        for index, (sample_input, sample_output) in enumerate(samples, start=1):
+            lines.extend(
+                [
+                    f"Sample {index} input:",
+                    sample_input.rstrip("\n"),
+                    f"Sample {index} output:",
+                    sample_output.rstrip("\n"),
+                ]
+            )
+    return "\n".join(lines) + "\n"
+
+
+def build_retry_prompt(
+    base_prompt: str,
+    *,
+    previous_code: str,
+    feedback: str,
+    attempt: int,
+    failure_label: str,
+) -> str:
+    return "\n".join(
+        [
+            base_prompt.rstrip(),
+            "",
+            f"Previous attempt {attempt} failed {failure_label}.",
+            "Revise the solution and return only corrected runnable Python code.",
+            "Keep the code concise and avoid long explanatory comments or step-by-step reasoning in comments.",
+            "",
+            "Previous code:",
+            previous_code.rstrip(),
+            "",
+            "Feedback:",
+            feedback.rstrip(),
+            "",
+        ]
+    )
+
+
+def extract_code(text: str) -> str:
+    match = _CODE_BLOCK_RE.search(text)
+    if match:
+        return match.group(1).strip() + "\n"
+    return text.strip() + "\n"
+
+
+def add_generated_code_metadata(
+    source: str,
+    *,
+    provider: str,
+    model: str,
+    contest_id: str,
+    task_name: str,
+) -> str:
+    generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    header = "\n".join(
+        [
+            "# Generated by contest-tools `ct ai solve`.",
+            f"# AI provider: {provider}",
+            f"# AI model: {model}",
+            f"# Contest: {contest_id}",
+            f"# Task: {task_name}",
+            f"# Generated at: {generated_at}",
+            "",
+        ]
+    )
+    return header + source.lstrip()
+
+
+def build_submission_feedback(status_data: dict[str, object]) -> str:
+    lines = [f"Final verdict: {status_data.get('status', 'unknown')}"]
+    score = status_data.get("score")
+    exec_time = status_data.get("exec_time")
+    memory = status_data.get("memory")
+    if isinstance(score, str) and score:
+        lines.append(f"Score: {score}")
+    if isinstance(exec_time, str) and exec_time:
+        lines.append(f"Execution time: {exec_time}")
+    if isinstance(memory, str) and memory:
+        lines.append(f"Memory: {memory}")
+    lines.append("The hidden tests did not pass. Revise the algorithm or edge-case handling.")
+    return "\n".join(lines)
+
+
+def validate_generated_code(source: str) -> list[str]:
+    try:
+        tree = ast.parse(source, filename="<generated>")
+    except SyntaxError as exc:
+        return [f"generated code is not valid Python: {exc.msg}"]
+
+    issues: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith(_BANNED_IMPORT_PREFIXES):
+                    issues.append(f"banned import: {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module.startswith(_BANNED_IMPORT_PREFIXES):
+                issues.append(f"banned import: {module}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _BANNED_CALL_NAMES:
+                issues.append(f"banned call: {node.func.id}()")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _BANNED_ATTR_NAMES:
+                issues.append(f"banned call: .{node.func.attr}()")
+    return issues
+
+
+def _http_post_json(url: str, *, headers: dict[str, str], payload: dict, timeout: float) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"AI provider request failed: {exc.code} {exc.reason}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"AI provider request failed: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise SystemExit(
+            "AI provider request timed out; for Ollama models with reasoning support, set [ai.ollama] think = false or increase ai.request_timeout"
+        ) from exc
+    return json.loads(body.decode("utf-8"))
+
+
+def _extract_openai_output_text(data: dict) -> str:
+    output_text = data.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+
+    parts: list[str] = []
+    for item in data.get("output", []):
+        if not isinstance(item, dict):
+            continue
+        for content in item.get("content", []):
+            if not isinstance(content, dict):
+                continue
+            text = content.get("text")
+            if content.get("type") == "output_text" and isinstance(text, str):
+                parts.append(text)
+    if parts:
+        return "".join(parts)
+    raise SystemExit("OpenAI response did not include output text")
+
+
+def _http_post_ollama_stream(url: str, *, headers: dict[str, str], payload: dict, timeout: float) -> AIResponse:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    parts: list[str] = []
+    deadline = time.monotonic() + timeout
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return AIResponse(text="".join(parts), timed_out=True)
+                sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.settimeout(remaining)
+                    except Exception:
+                        pass
+                line = response.readline()
+                if not line:
+                    break
+                chunk = json.loads(line.decode("utf-8"))
+                text = chunk.get("response")
+                if isinstance(text, str):
+                    parts.append(text)
+                if chunk.get("done") is True:
+                    return AIResponse(text="".join(parts), timed_out=False)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"AI provider request failed: {exc.code} {exc.reason}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"AI provider request failed: {exc.reason}") from exc
+    except TimeoutError:
+        return AIResponse(text="".join(parts), timed_out=True)
+    return AIResponse(text="".join(parts), timed_out=False)
+
+
+def generate_solution(
+    *,
+    provider: str,
+    model: str,
+    prompt: str,
+    config: AIConfig,
+) -> AIResponse:
+    if provider == "openai":
+        return generate_solution_openai(model=model, prompt=prompt, config=config)
+    if provider == "ollama":
+        return generate_solution_ollama(model=model, prompt=prompt, config=config)
+    raise SystemExit(f"unsupported AI provider: {provider}")
+
+
+def generate_solution_openai(*, model: str, prompt: str, config: AIConfig) -> AIResponse:
+    api_key_env = config.openai.api_key_env or "OPENAI_API_KEY"
+    api_key = os.environ.get(api_key_env)
+    if not api_key:
+        raise SystemExit(f"{api_key_env} is not set")
+
+    base_url = (config.openai.base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    data = _http_post_json(
+        f"{base_url}/responses",
+        headers={"Authorization": f"Bearer {api_key}"},
+        payload={
+            "model": model,
+            "instructions": SYSTEM_PROMPT,
+            "input": prompt,
+            "text": {"format": {"type": "text"}},
+        },
+        timeout=config.request_timeout,
+    )
+    return AIResponse(text=_extract_openai_output_text(data))
+
+
+def generate_solution_ollama(*, model: str, prompt: str, config: AIConfig) -> AIResponse:
+    base_url = (config.ollama.base_url or DEFAULT_OLLAMA_BASE_URL).rstrip("/")
+    headers: dict[str, str] = {}
+    api_key_env = config.ollama.api_key_env
+    if api_key_env:
+        api_key = os.environ.get(api_key_env)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    response = _http_post_ollama_stream(
+        f"{base_url}/api/generate",
+        headers=headers,
+        payload={
+            "model": model,
+            "prompt": prompt,
+            "system": SYSTEM_PROMPT,
+            "stream": True,
+            "think": False if config.ollama.think is None else config.ollama.think,
+        },
+        timeout=config.request_timeout,
+    )
+    if not isinstance(response.text, str) or not response.text.strip():
+        raise SystemExit("Ollama response did not include generated code")
+    return response

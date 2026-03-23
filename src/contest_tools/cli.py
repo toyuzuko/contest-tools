@@ -1,15 +1,33 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import os
-import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from contest_tools.ai import (
+    EXECUTION_CONFIRMATION,
+    SUBMISSION_CONFIRMATION,
+    add_generated_code_metadata,
+    build_execution_confirmation_message,
+    build_problem_prompt,
+    build_retry_prompt,
+    build_submission_feedback,
+    build_submission_confirmation_message,
+    extract_code,
+    generate_solution,
+    load_ai_config,
+    load_ai_policy,
+    require_ai_execution_flag,
+    require_exact_confirmation,
+    resolve_provider_and_model,
+    validate_generated_code,
+)
 from contest_tools.atcoder import fetch_contest_metadata, fetch_task_statements
 from contest_tools.main_versions import (
     archived_file_path,
@@ -45,9 +63,6 @@ from contest_tools.workspace import (
     upsert_project_metadata,
     write_json,
 )
-
-CPLIB_IMPORT_RE = re.compile(r"from cplib\.[^\s]*\.[^\s]* import")
-
 
 def write_file(path: Path, content: str, *, executable: bool = False, overwrite: bool = False) -> None:
     if path.exists() and not overwrite:
@@ -101,7 +116,22 @@ def get_default_oj_cookie_path() -> Path:
 
 
 def has_cplib_imports(path: Path) -> bool:
-    return bool(CPLIB_IMPORT_RE.search(path.read_text(encoding="utf-8")))
+    source = path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(path))
+    except SyntaxError:
+        return "cplib" in source
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.module and (node.module == "cplib" or node.module.startswith("cplib.")):
+                return True
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "cplib" or alias.name.startswith("cplib."):
+                    return True
+
+    return False
 
 
 def locate_cplib_expander(start: Path) -> Path | None:
@@ -247,6 +277,20 @@ def command_new(args: argparse.Namespace) -> int:
     workspace_root = require_workspace_root(Path.cwd(), args.workspace)
     templates = load_template_bundle(workspace_root)
     contest_id = args.contest_id
+    failed_tasks: list[tuple[str, str]] = []
+    if args.ai_solve_all:
+        require_ai_execution_flag(args.allow_ai)
+        if not args.statements:
+            raise SystemExit("`ct new --ai-solve-all` requires statements to be enabled")
+        if (args.test or args.submit) and not args.tests:
+            raise SystemExit("`ct new --ai-solve-all --test` requires tests to be enabled")
+        if args.submit and not args.test:
+            raise SystemExit("`ct new --ai-solve-all --submit` also requires --test")
+        if args.retry_on_verdict and not args.submit:
+            raise SystemExit("`ct new --ai-solve-all --retry-on-verdict` requires --submit")
+        if args.submit and args.ai_submission != "allowed":
+            raise SystemExit("`ct new --ai-solve-all --submit` requires --ai-submission allowed")
+
     contest, fetched_tasks = fetch_contest_metadata(contest_id)
     fetched_by_label = {normalize_label(task["label"]): task for task in fetched_tasks}
     labels = parse_task_labels(args.tasks, contest_id) if args.tasks is not None else [task["label"] for task in fetched_tasks]
@@ -275,7 +319,14 @@ def command_new(args: argparse.Namespace) -> int:
         created_tasks.append((task_dir, task_entries[-1]["url"]))
 
     metadata_path = contest_dir / "contest.cp.json"
-    metadata = build_project_metadata(contest, task_entries)
+    ai_policy = None
+    if args.ai_submission is not None or args.ai_notes is not None:
+        submission = args.ai_submission or "unknown"
+        ai_policy = {"submission": submission}
+        if args.ai_notes is not None:
+            ai_policy["notes"] = args.ai_notes
+
+    metadata = build_project_metadata(contest, task_entries, ai_policy=ai_policy)
     write_json(metadata_path, metadata)
 
     if args.statements:
@@ -286,8 +337,111 @@ def command_new(args: argparse.Namespace) -> int:
         for task_dir, task_url in created_tasks:
             download_task_samples(task_url, task_dir)
 
+    if args.ai_solve_all:
+        require_exact_confirmation(
+            "\n".join(
+                [
+                    f"Contest: {contest_id}",
+                    f"Tasks: {len(created_tasks)}",
+                    "This command will generate AI-written solutions for every created task.",
+                ]
+            ),
+            EXECUTION_CONFIRMATION,
+            provided=args.ai_confirm_execute_all,
+            option_name="--ai-confirm-execute-all",
+        )
+        if args.submit:
+            require_exact_confirmation(
+                "\n".join(
+                    [
+                        f"Contest: {contest_id}",
+                        f"Tasks: {len(created_tasks)}",
+                        "This command will submit AI-written solutions for every created task.",
+                        "If the contest does not allow AI use, your account may be penalized.",
+                    ]
+                ),
+                SUBMISSION_CONFIRMATION,
+                provided=args.ai_confirm_submit_all,
+                option_name="--ai-confirm-submit-all",
+            )
+
+        mode_parts = ["generate"]
+        if args.test:
+            mode_parts.append("test")
+        if args.submit:
+            mode_parts.append("submit")
+        succeeded_tasks: list[str] = []
+        failed_tasks: list[tuple[str, str]] = []
+        for task_dir, _task_url in created_tasks:
+            print()
+            print(f"=== AI Batch Start: {task_dir.name} ({'/'.join(mode_parts)}) ===")
+            ai_args = argparse.Namespace(
+                task_dir=str(task_dir),
+                provider=None,
+                model=None,
+                output=None,
+                allow_ai=True,
+                confirm_execute=EXECUTION_CONFIRMATION,
+                test=args.test,
+                submit=args.submit,
+                allow_ai_submit=args.submit,
+                confirm_submit=SUBMISSION_CONFIRMATION if args.submit else None,
+                error=None,
+                timeout=2.0,
+                watch=args.watch,
+                retry_on_verdict=args.retry_on_verdict,
+                watch_interval=args.watch_interval,
+                expand_output="submit.py",
+                copy=True,
+                submit_url=None,
+                submit_language=None,
+                submit_python_version=None,
+                submit_python_interpreter=None,
+                submit_wait=None,
+                submit_open=None,
+                submit_yes=None,
+                submit_guess=None,
+                submit_dry_run=False,
+            )
+            try:
+                result = command_ai_solve(ai_args)
+                if result != 0:
+                    failed_tasks.append((task_dir.name, f"AI solve returned exit code {result}"))
+                    print(f"=== AI Batch Failed: {task_dir.name} ===")
+                    print(f"AI solve returned exit code {result}")
+                    print(f"Skipping {task_dir.name} and continuing")
+                    continue
+                succeeded_tasks.append(task_dir.name)
+                print(f"=== AI Batch Success: {task_dir.name} ===")
+            except subprocess.CalledProcessError as exc:
+                detail = exc.output.strip() if isinstance(exc.output, str) and exc.output.strip() else str(exc)
+                failed_tasks.append((task_dir.name, detail))
+                print(f"=== AI Batch Failed: {task_dir.name} ===")
+                print(detail)
+                print(f"Skipping {task_dir.name} and continuing")
+            except SystemExit as exc:
+                detail = str(exc) or f"SystemExit({exc.code})"
+                failed_tasks.append((task_dir.name, detail))
+                print(f"=== AI Batch Failed: {task_dir.name} ===")
+                print(detail)
+                print(f"Skipping {task_dir.name} and continuing")
+
+        print()
+        print(f"AI batch summary for {contest_id}:")
+        print(f"  succeeded: {len(succeeded_tasks)}")
+        print(f"  failed: {len(failed_tasks)}")
+        if succeeded_tasks:
+            print("  solved tasks: " + ", ".join(succeeded_tasks))
+        if failed_tasks:
+            for task_name, detail in failed_tasks:
+                first_line = detail.splitlines()[0]
+                print(f"  failed task {task_name}: {first_line}")
+            print("Some tasks failed and were skipped")
+
     print(f"Created scaffold for {contest_id} in {contest_dir}")
     print(f"Updated metadata: {metadata_path.name}")
+    if args.ai_solve_all and failed_tasks:
+        return 1
     return 0
 
 
@@ -738,7 +892,7 @@ def command_test(args: argparse.Namespace) -> int:
     if args.error is not None:
         cmd.extend(["-e", args.error])
 
-    run_checked(cmd, cwd=script_to_test.parent)
+    run_checked_live(cmd, cwd=script_to_test.parent)
 
     if args.copy:
         copy_to_clipboard(script_to_test)
@@ -811,6 +965,202 @@ def command_submit(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_ai_solve(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    contest_dir = task_dir.parent
+    workspace_root = require_workspace_root(task_dir, None)
+    config = load_ai_config(workspace_root)
+    if args.retry_on_verdict and not args.submit:
+        raise SystemExit("AI verdict retry requires --submit")
+
+    require_ai_execution_flag(args.allow_ai)
+    provider, model = resolve_provider_and_model(config, provider=args.provider, model=args.model)
+    require_exact_confirmation(
+        build_execution_confirmation_message(
+            contest_id=contest_dir.name,
+            task_name=task_dir.name,
+            provider=provider,
+            model=model,
+        ),
+        EXECUTION_CONFIRMATION,
+        provided=args.confirm_execute,
+        option_name="--confirm-execute",
+    )
+
+    output_name = args.output or config.output
+    output_path = (task_dir / output_name).resolve()
+    prompt = build_problem_prompt(task_dir)
+    if args.submit:
+        if not args.allow_ai_submit:
+            raise SystemExit("AI submission requires --allow-ai-submit")
+
+        policy = load_ai_policy(contest_dir)
+        if policy.submission != "allowed":
+            raise SystemExit(
+                "AI submission is blocked unless contest.cp.json sets ai_policy.submission = \"allowed\" after you verify the contest rules"
+            )
+
+        require_exact_confirmation(
+            build_submission_confirmation_message(
+                contest_id=contest_dir.name,
+                task_name=task_dir.name,
+                policy=policy,
+            ),
+            SUBMISSION_CONFIRMATION,
+            provided=args.confirm_submit,
+            option_name="--confirm-submit",
+        )
+
+    total_submission_attempts = config.max_submission_attempts if args.retry_on_verdict else 1
+    for submission_attempt in range(1, total_submission_attempts + 1):
+        test_failed_exc: subprocess.CalledProcessError | None = None
+        for attempt in range(1, config.max_attempts + 1):
+            if provider == "ollama":
+                base_url = config.ollama.base_url
+                think = config.ollama.think
+            else:
+                base_url = config.openai.base_url
+                think = "n/a"
+            print(
+                "Sending AI request:"
+                f" provider={provider}"
+                f" model={model}"
+                f" url={base_url}"
+                f" prompt_chars={len(prompt)}"
+                f" think={think}"
+                f" timeout={config.request_timeout}"
+                f" attempt={attempt}/{config.max_attempts}"
+                f" submission_attempt={submission_attempt}/{total_submission_attempts}"
+            )
+            response = generate_solution(provider=provider, model=model, prompt=prompt, config=config)
+            print("Received AI response")
+            if response.timed_out:
+                if attempt >= config.max_attempts:
+                    raise SystemExit("AI generation timed out before producing a complete response")
+                print("AI generation timed out; regenerating with partial output and timeout feedback")
+                prompt = build_retry_prompt(
+                    build_problem_prompt(task_dir),
+                    previous_code=response.text,
+                    feedback=(
+                        "The previous generation timed out before completion.\n"
+                        "Reduce comment-heavy thinking or step-by-step reasoning inside the code.\n"
+                        "Keep comments minimal and only when they are necessary."
+                    ),
+                    attempt=attempt,
+                    failure_label="generation timeout",
+                )
+                continue
+            source = add_generated_code_metadata(
+                extract_code(response.text),
+                provider=provider,
+                model=model,
+                contest_id=contest_dir.name,
+                task_name=task_dir.name,
+            )
+            print("Validating generated code")
+            issues = validate_generated_code(source)
+            if issues:
+                print("Generated code failed safety checks:")
+                for issue in issues:
+                    print(f"  {issue}")
+                if attempt >= config.max_attempts:
+                    raise SystemExit("generated code failed safety checks:\n- " + "\n- ".join(issues))
+                print("Regenerating with safety feedback")
+                prompt = build_retry_prompt(
+                    build_problem_prompt(task_dir),
+                    previous_code=source,
+                    feedback="\n".join(f"- {issue}" for issue in issues),
+                    attempt=attempt,
+                    failure_label="safety checks",
+                )
+                continue
+
+            print(f"Writing generated code to {output_path}")
+            output_path.write_text(source, encoding="utf-8")
+            output_path.chmod(0o755)
+            print(f"Generated AI solution: {output_path}")
+
+            if not args.test and not args.submit:
+                return 0
+
+            test_args = argparse.Namespace(
+                script=str(output_path),
+                error=args.error,
+                timeout=args.timeout,
+                output=args.expand_output,
+                copy=args.copy,
+                submit=False,
+                submit_url=None,
+                submit_language=None,
+                submit_python_version=None,
+                submit_python_interpreter=None,
+                submit_wait=None,
+                submit_open=None,
+                submit_yes=None,
+                submit_guess=None,
+                submit_dry_run=False,
+            )
+            try:
+                command_test(test_args)
+                test_failed_exc = None
+                break
+            except subprocess.CalledProcessError as exc:
+                test_failed_exc = exc
+                if attempt >= config.max_attempts:
+                    raise
+                print("Sample tests failed; regenerating with test feedback")
+                prompt = build_retry_prompt(
+                    build_problem_prompt(task_dir),
+                    previous_code=source,
+                    feedback=exc.output or "",
+                    attempt=attempt,
+                    failure_label="sample tests",
+                )
+
+        if test_failed_exc is not None:
+            raise test_failed_exc
+
+        if not args.submit:
+            return 0
+
+        submit_args = argparse.Namespace(
+            script=output_path.name,
+            task_dir=str(task_dir),
+            url=args.submit_url,
+            output=args.expand_output,
+            language=args.submit_language,
+            python_version=args.submit_python_version,
+            python_interpreter=args.submit_python_interpreter,
+            wait=args.submit_wait,
+            open=args.submit_open,
+            yes=args.submit_yes,
+            guess=args.submit_guess,
+            dry_run=args.submit_dry_run,
+        )
+        submit_result = command_submit(submit_args)
+        if args.submit_dry_run:
+            return submit_result
+        if not args.watch and not args.retry_on_verdict:
+            return submit_result
+
+        status_data = _watch_submission_until_final(task_dir, interval=args.watch_interval or config.watch_interval)
+        final_status = str(status_data["status"])
+        if final_status == "AC":
+            return 0
+        if not args.retry_on_verdict or final_status not in config.submission_retry_verdicts or submission_attempt >= total_submission_attempts:
+            return 1
+        print(f"Submission verdict {final_status}; regenerating with submission feedback")
+        prompt = build_retry_prompt(
+            build_problem_prompt(task_dir),
+            previous_code=output_path.read_text(encoding="utf-8"),
+            feedback=build_submission_feedback(status_data),
+            attempt=submission_attempt,
+            failure_label="hidden judge verdict",
+        )
+
+    return 1
+
+
 def _resolve_submission_target(args: argparse.Namespace) -> tuple[Path | None, str]:
     task_dir = require_task_dir(Path.cwd(), args.task_dir) if args.task_dir is not None else find_task_dir(Path.cwd())
     if args.url is not None:
@@ -833,6 +1183,28 @@ def _print_submission_status(status_data: dict[str, object]) -> None:
         print(f"Execution Time: {status_data['exec_time']}")
     if status_data.get("memory"):
         print(f"Memory: {status_data['memory']}")
+
+
+def _watch_submission_until_final(task_dir: Path, *, interval: float) -> dict[str, object]:
+    latest_state = load_latest_submission_state(task_dir)
+    submission_url = latest_state.get("submission_url")
+    if not isinstance(submission_url, str) or not submission_url:
+        raise SystemExit("latest submission state is missing submission_url")
+
+    last_status: str | None = None
+    while True:
+        status_data = fetch_submission_status(submission_url)
+        latest_state.update(status_data)
+        save_latest_submission_state(task_dir, latest_state)
+
+        current_status = str(status_data["status"])
+        if current_status != last_status:
+            _print_submission_status(status_data)
+            last_status = current_status
+
+        if bool(status_data.get("finished")) or is_final_submission_status(current_status):
+            return status_data
+        time.sleep(interval)
 
 
 def command_status(args: argparse.Namespace) -> int:
@@ -877,6 +1249,17 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("--statements", action=argparse.BooleanOptionalAction, default=True)
     new_parser.add_argument("--tests", action=argparse.BooleanOptionalAction, default=True)
     new_parser.add_argument("--random-test-templates", action=argparse.BooleanOptionalAction, default=False)
+    new_parser.add_argument("--ai-submission", choices=["allowed", "forbidden", "unknown"])
+    new_parser.add_argument("--ai-notes")
+    new_parser.add_argument("--allow-ai", action="store_true")
+    new_parser.add_argument("--ai-solve-all", action="store_true")
+    new_parser.add_argument("--test", action=argparse.BooleanOptionalAction, default=False)
+    new_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
+    new_parser.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False)
+    new_parser.add_argument("--retry-on-verdict", action="store_true")
+    new_parser.add_argument("--watch-interval", type=float)
+    new_parser.add_argument("--ai-confirm-execute-all")
+    new_parser.add_argument("--ai-confirm-submit-all")
     new_parser.set_defaults(func=command_new)
 
     add_parser = subparsers.add_parser("add", help="add task scaffolds inside an existing contest")
@@ -981,6 +1364,38 @@ def build_parser() -> argparse.ArgumentParser:
     expand_parser.add_argument("--output", default="submit.py")
     expand_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
     expand_parser.set_defaults(func=command_expand)
+
+    ai_parser = subparsers.add_parser("ai", help="generate an AI-written solution with guarded execution")
+    ai_subparsers = ai_parser.add_subparsers(dest="ai_command", required=True)
+
+    ai_solve_parser = ai_subparsers.add_parser("solve", help="generate a Python solution from the fetched problem statement")
+    ai_solve_parser.add_argument("--task-dir")
+    ai_solve_parser.add_argument("--provider", choices=["openai", "ollama"])
+    ai_solve_parser.add_argument("--model")
+    ai_solve_parser.add_argument("--output")
+    ai_solve_parser.add_argument("--allow-ai", action="store_true")
+    ai_solve_parser.add_argument("--confirm-execute")
+    ai_solve_parser.add_argument("--test", action=argparse.BooleanOptionalAction, default=False)
+    ai_solve_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
+    ai_solve_parser.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False)
+    ai_solve_parser.add_argument("--retry-on-verdict", action="store_true")
+    ai_solve_parser.add_argument("--watch-interval", type=float)
+    ai_solve_parser.add_argument("--allow-ai-submit", action="store_true")
+    ai_solve_parser.add_argument("--confirm-submit")
+    ai_solve_parser.add_argument("-e", "--error")
+    ai_solve_parser.add_argument("-t", "--timeout", type=float, default=2.0)
+    ai_solve_parser.add_argument("--expand-output", default="submit.py")
+    ai_solve_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
+    ai_solve_parser.add_argument("--submit-url")
+    ai_solve_parser.add_argument("--submit-language")
+    ai_solve_parser.add_argument("--submit-python-version", choices=["2", "3", "auto", "all"])
+    ai_solve_parser.add_argument("--submit-python-interpreter", choices=["cpython", "pypy", "all"])
+    ai_solve_parser.add_argument("--submit-wait", type=float)
+    ai_solve_parser.add_argument("--submit-open", action=argparse.BooleanOptionalAction, default=None)
+    ai_solve_parser.add_argument("--submit-yes", action=argparse.BooleanOptionalAction, default=None)
+    ai_solve_parser.add_argument("--submit-guess", action=argparse.BooleanOptionalAction, default=None)
+    ai_solve_parser.add_argument("--submit-dry-run", action="store_true")
+    ai_solve_parser.set_defaults(func=command_ai_solve)
 
     test_parser = subparsers.add_parser("test", help="run sample tests with oj")
     test_parser.add_argument("script", nargs="?", default="main.py")

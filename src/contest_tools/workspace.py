@@ -133,7 +133,7 @@ def build_task_entry(
     return entry
 
 
-def build_project_metadata(contest: dict, tasks: list[dict]) -> dict:
+def build_project_metadata(contest: dict, tasks: list[dict], *, ai_policy: dict | None = None) -> dict:
     contest_metadata = {
         "id": contest["id"],
         "source": "contest-tools",
@@ -144,10 +144,13 @@ def build_project_metadata(contest: dict, tasks: list[dict]) -> dict:
     url = contest.get("url")
     if isinstance(url, str) and url:
         contest_metadata["url"] = url
-    return {
+    metadata = {
         "contest": contest_metadata,
         "tasks": tasks,
     }
+    if ai_policy is not None:
+        metadata["ai_policy"] = ai_policy
+    return metadata
 
 
 def write_json(path: Path, data: dict) -> None:
