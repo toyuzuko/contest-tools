@@ -501,6 +501,139 @@ def test_open_can_run_configured_layout_from_task_dir(tmp_path: Path, monkeypatc
     ]
 
 
+def test_open_can_use_default_layout_from_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[open]",
+                'default_layout = "echo_task"',
+                "",
+                "[open.layouts.echo_task]",
+                'command = ["runner", "{task_dir}"]',
+                "print_path = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["open", "A"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [(["runner", str(task_dir)], task_dir)]
+
+
+def test_open_can_run_configured_layout_for_another_task_in_same_contest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    current_task_dir = contest_dir / "C"
+    current_task_dir.mkdir()
+    target_task_dir = contest_dir / "D"
+    target_task_dir.mkdir()
+    (target_task_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (target_task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[open.layouts.nvim_task]",
+                "command = [",
+                '  "nvim",',
+                '  "-c", "edit {problem_ja_md}",',
+                '  "-c", "vsplit {main_py}",',
+                '  "-c", "normal \\\\<Space>tt",',
+                "]",
+                "print_path = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(current_task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["open", "D", "--layout", "nvim_task"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [
+        (
+            [
+                "nvim",
+                "-c",
+                f"edit {target_task_dir / 'problem.ja.md'}",
+                "-c",
+                f"vsplit {target_task_dir / 'main.py'}",
+                "-c",
+                "normal \\<Space>tt",
+            ],
+            target_task_dir,
+        )
+    ]
+
+
+def test_open_can_run_configured_layout_for_task_in_another_contest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc001")
+    current_task_dir = contest_dir / "C"
+    current_task_dir.mkdir()
+    other_contest_dir = workspace / "contests" / "abc002"
+    other_contest_dir.mkdir()
+    target_task_dir = other_contest_dir / "E"
+    target_task_dir.mkdir()
+    (target_task_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (target_task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[open.layouts.nvim_task]",
+                "command = [",
+                '  "nvim",',
+                '  "-c", "edit {problem_ja_md}",',
+                '  "-c", "vsplit {main_py}",',
+                '  "-c", "normal \\\\<Space>tt",',
+                "]",
+                "print_path = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(current_task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["open", "abc002/E", "--layout", "nvim_task"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [
+        (
+            [
+                "nvim",
+                "-c",
+                f"edit {target_task_dir / 'problem.ja.md'}",
+                "-c",
+                f"vsplit {target_task_dir / 'main.py'}",
+                "-c",
+                "normal \\<Space>tt",
+            ],
+            target_task_dir,
+        )
+    ]
+
+
 def test_open_layout_can_still_print_target_path_when_requested(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     workspace, contest_dir = build_workspace(tmp_path, "abc999")
     task_dir = contest_dir / "A"
@@ -527,6 +660,182 @@ def test_open_layout_can_still_print_target_path_when_requested(tmp_path: Path, 
 
     assert capsys.readouterr().out.strip() == str(task_dir)
     assert launched == [(["nvim", str(task_dir)], task_dir)]
+
+
+def test_switch_can_run_configured_layout_for_another_task_in_same_contest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    current_task_dir = contest_dir / "C"
+    current_task_dir.mkdir()
+    target_task_dir = contest_dir / "D"
+    target_task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[switch.layouts.nvim_solve]",
+                'command = ["switcher", "{task_dir}", "{main_py}", "{problem_ja_md}"]',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(current_task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["switch", "D", "--layout", "nvim_solve"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [
+        (
+            [
+                "switcher",
+                str(target_task_dir),
+                str(target_task_dir / "main.py"),
+                str(target_task_dir / "problem.ja.md"),
+            ],
+            target_task_dir,
+        )
+    ]
+
+
+def test_switch_can_use_default_layout_from_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    current_task_dir = contest_dir / "C"
+    current_task_dir.mkdir()
+    target_task_dir = contest_dir / "D"
+    target_task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[switch]",
+                'default_layout = "echo_task"',
+                "",
+                "[switch.layouts.echo_task]",
+                'command = ["switcher", "{task_dir}"]',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(current_task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["switch", "D"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [(["switcher", str(target_task_dir)], target_task_dir)]
+
+
+def test_switch_can_run_configured_layout_for_task_in_another_contest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc001")
+    current_task_dir = contest_dir / "C"
+    current_task_dir.mkdir()
+    other_contest_dir = workspace / "contests" / "abc002"
+    other_contest_dir.mkdir()
+    target_task_dir = other_contest_dir / "E"
+    target_task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[switch.layouts.nvim_solve]",
+                'command = ["switcher", "{task_dir}"]',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(current_task_dir)
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["switch", "abc002/E", "--layout", "nvim_solve"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [(["switcher", str(target_task_dir)], target_task_dir)]
+
+
+def test_switch_layout_can_use_env_placeholder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[switch.layouts.nvim_solve]",
+                'command = ["nvr", "--servername", "{env:NVIM}", "-cc", "edit {main_py}"]',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setenv("NVIM", "/tmp/nvim.sock")
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["switch", "A", "--layout", "nvim_solve"]) == 0
+    assert launched == [(["nvr", "--servername", "/tmp/nvim.sock", "-cc", f"edit {task_dir / 'main.py'}"], task_dir)]
+
+
+def test_switch_fails_when_required_env_placeholder_is_not_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[switch.layouts.nvim_solve]",
+                'command = ["nvr", "--servername", "{env:NVIM}"]',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(task_dir)
+    monkeypatch.delenv("NVIM", raising=False)
+
+    with pytest.raises(SystemExit, match=r"required environment variable is not set: NVIM"):
+        cli.main(["switch", "A", "--layout", "nvim_solve"])
+
+
+def test_open_layout_can_use_env_placeholder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (workspace / "contest-tools.toml").write_text(
+        "\n".join(
+            [
+                "[open.layouts.echo_env]",
+                'command = ["runner", "{env:CT_TEST_ENV}", "{task_dir}"]',
+                "print_path = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    launched: list[tuple[list[str], Path | None]] = []
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setenv("CT_TEST_ENV", "ok")
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+
+    assert cli.main(["open", "A", "--layout", "echo_env"]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert launched == [(["runner", "ok", str(task_dir)], task_dir)]
 
 
 def test_main_new_archives_current_and_creates_fresh_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -840,6 +1149,91 @@ def test_test_can_trigger_submit_after_success(tmp_path: Path, monkeypatch: pyte
     assert submitted[0].dry_run is True
 
 
+def test_test_can_forward_submit_watch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('ok')\n", encoding="utf-8")
+
+    submitted: list[argparse.Namespace] = []
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: "")
+    monkeypatch.setattr(cli, "command_submit", lambda args: submitted.append(args) or 0)
+    monkeypatch.setattr(cli, "copy_to_clipboard", lambda path: None)
+
+    assert cli.main(["test", "--submit", "--watch", "--watch-interval", "5"]) == 0
+
+    assert submitted[0].watch is True
+    assert submitted[0].watch_interval == 5.0
+
+
+def test_test_can_pass_judge_command_to_oj(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('ok')\n", encoding="utf-8")
+
+    executed: list[tuple[list[str], Path | None]] = []
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: executed.append((cmd, cwd)) or "")
+    monkeypatch.setattr(cli, "copy_to_clipboard", lambda path: None)
+
+    assert cli.main(["test", "--judge-command", "./spj.py"]) == 0
+
+    assert len(executed) == 1
+    assert "--judge-command" in executed[0][0]
+    assert "./spj.py" in executed[0][0]
+
+
+def test_test_can_run_interactive_judge_via_oj_test_reactive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('ok')\n", encoding="utf-8")
+
+    executed: list[tuple[list[str], Path | None]] = []
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: executed.append((cmd, cwd)) or "")
+    monkeypatch.setattr(cli, "copy_to_clipboard", lambda path: None)
+
+    assert cli.main(["test", "--interactive-judge", "python3 interactive_judge.py"]) == 0
+
+    assert len(executed) == 1
+    assert "test-reactive" in executed[0][0]
+    assert "python3 interactive_judge.py" in executed[0][0]
+
+
+def test_test_interactive_judge_conflicts_with_special_judge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    monkeypatch.chdir(task_dir)
+
+    with pytest.raises(SystemExit, match="cannot be used with --judge-command"):
+        cli.main(["test", "--interactive-judge", "python3 interactive_judge.py", "--judge-command", "./spj.py"])
+
+
+def test_test_watch_requires_submit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "abc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('ok')\n", encoding="utf-8")
+
+    monkeypatch.chdir(task_dir)
+
+    with pytest.raises(SystemExit, match="`ct test --watch` requires --submit"):
+        cli.main(["test", "--watch"])
+
+
 def test_test_submits_expanded_artifact_when_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _workspace, contest_dir = build_workspace(tmp_path, "abc999")
     task_dir = contest_dir / "A"
@@ -989,6 +1383,61 @@ def test_ai_solve_requires_allow_ai_flag(tmp_path: Path, monkeypatch: pytest.Mon
 
     with pytest.raises(SystemExit, match="requires --allow-ai"):
         cli.main(["ai", "solve"])
+
+
+def test_ai_solve_all_can_run_batch_from_contest_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    for label in ["A", "B"]:
+        task_dir = contest_dir / label
+        task_dir.mkdir(parents=True)
+        (task_dir / "problem.en.md").write_text("# problem\n", encoding="utf-8")
+    (workspace / "contest-tools.toml").write_text("[ai]\ndefault_provider = \"openai\"\n", encoding="utf-8")
+    write_json(
+        contest_dir / "contest.cp.json",
+        {
+            "contest": {"id": "awc001", "source": "contest-tools"},
+            "tasks": [
+                {"label": "A", "directory": {"path": "A", "testdir": "test", "submit": "main.py"}},
+                {"label": "B", "directory": {"path": "B", "testdir": "test", "submit": "main.py"}},
+            ],
+        },
+    )
+
+    tested: list[argparse.Namespace] = []
+    monkeypatch.chdir(contest_dir)
+    monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: ai.AIResponse(text="print('ok')\n"))
+    monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
+
+    assert (
+        cli.main(
+            [
+                "ai",
+                "solve",
+                "--all",
+                "--allow-ai",
+                "--test",
+                "--confirm-execute",
+                "ALLOW-AI-CODEGEN",
+            ]
+        )
+        == 0
+    )
+
+    out = capsys.readouterr().out
+    assert "=== AI Batch Start: A (generate/test) ===" in out
+    assert "=== AI Batch Start: B (generate/test) ===" in out
+    assert "AI batch summary for awc001:" in out
+    assert [Path(args.script).parent.name for args in tested] == ["A", "B"]
+
+
+def test_ai_solve_all_submit_requires_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    monkeypatch.chdir(contest_dir)
+
+    with pytest.raises(SystemExit, match="`ct ai solve --all --submit` also requires --test"):
+        cli.main(["ai", "solve", "--all", "--allow-ai", "--submit", "--confirm-execute", "ALLOW-AI-CODEGEN"])
 
 
 def test_ai_solve_generates_output_after_explicit_confirmation(
@@ -1254,6 +1703,105 @@ def test_ai_solve_retries_after_sample_test_failure(tmp_path: Path, monkeypatch:
     assert len(prompts) == 2
     assert "WA on sample 1" in prompts[1]
     assert "print('wrong')" in prompts[1]
+
+
+def test_ai_solve_uses_float_directive_for_auto_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir(parents=True)
+    (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+
+    tested: list[argparse.Namespace] = []
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(
+        cli,
+        "generate_solution",
+        lambda provider, model, prompt, config: ai.AIResponse(
+            text="\n".join(["# ct-ai-test:", "# mode: float", "# error: 1e-6", "print('ok')", ""])
+        ),
+    )
+    monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
+
+    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+
+    assert tested[0].error == "1e-6"
+    generated = (task_dir / "ai.main.py").read_text(encoding="utf-8")
+    assert "#--------------------------------------------\n# ct-ai-test:\n# mode: float\n# error: 1e-6\n" in generated
+
+
+def test_ai_solve_test_path_populates_test_namespace_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir(parents=True)
+    (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+
+    executed: list[tuple[list[str], Path | None]] = []
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: ai.AIResponse(text="print('ok')\n"))
+    monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: executed.append((cmd, cwd)) or "")
+    monkeypatch.setattr(cli, "copy_to_clipboard", lambda path: None)
+
+    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+
+    assert len(executed) == 1
+    assert executed[0][1] == task_dir
+    assert "onlinejudge_command.main" in executed[0][0]
+
+
+def test_ai_solve_generates_special_judge_when_directive_requests_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir(parents=True)
+    (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+
+    tested: list[argparse.Namespace] = []
+    prompts: list[str] = []
+    responses = iter(
+        [
+            ai.AIResponse(text="\n".join(["# ct-ai-test:", "# mode: special_judge", "print('ok')", ""])),
+            ai.AIResponse(text="import sys\nraise SystemExit(0)\n"),
+        ]
+    )
+
+    def fake_generate_solution(provider, model, prompt, config):
+        prompts.append(prompt)
+        return next(responses)
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
+    monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
+
+    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+
+    assert len(prompts) == 2
+    assert tested[0].judge_command.endswith(" spj.py")
+    assert (task_dir / "spj.py").is_file()
+
+
+def test_ai_solve_generates_interactive_judge_when_directive_requests_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir(parents=True)
+    (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
+
+    tested: list[argparse.Namespace] = []
+    responses = iter(
+        [
+            ai.AIResponse(text="\n".join(["# ct-ai-test:", "# mode: interactive", "print('ok')", ""])),
+            ai.AIResponse(text="import sys\nraise SystemExit(0)\n"),
+        ]
+    )
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: next(responses))
+    monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
+
+    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+
+    assert tested[0].interactive_judge.endswith(" interactive_judge.py")
+    assert (task_dir / "interactive_judge.py").is_file()
 
 
 def test_ai_solve_retries_after_submission_verdict_failure(

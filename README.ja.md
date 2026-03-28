@@ -39,22 +39,6 @@ uv run ct test
 uv run ct submit
 ```
 
-もう少し実用寄りに書くと、普段は次の流れになります。
-
-```bash
-cd ~/GitHub/competitive-programming/contests
-uv run ct new abc999
-
-cd ~/GitHub/competitive-programming/contests/abc999
-uv run ct open A --file main.py
-
-cd ~/GitHub/competitive-programming/contests/abc999/A
-uv run ct test
-uv run ct submit --dry-run
-uv run ct submit
-uv run ct watch
-```
-
 ## コマンド
 
 ### `ct new`
@@ -107,6 +91,18 @@ uv run ct watch
   - `oj` で sample test を走らせます。
 - `uv run ct test --submit`
   - 全 sample 通過後に `ct submit` を自動で呼びます。
+- `uv run ct test --submit --watch`
+  - 自動 submit 後に最終結果まで待ちます。
+- `uv run ct test -e 1e-6`
+  - `oj test -e` をそのまま使って、絶対誤差または相対誤差が指定値以内なら正解として扱います。
+- `uv run ct test --judge-command ./spj.py`
+  - `oj test --judge-command` をそのまま使って special judge で判定します。
+  - `spj.py` は `input.txt actual-output.txt expected-output.txt` を受け取る実行可能スクリプトにしてください。
+  - `random init` の `judge.py` とは用途が違うので、別名にするのを勧めます。
+- `uv run ct test --interactive-judge "python3 interactive_judge.py"`
+  - `oj test-reactive` を使って interactive judge と接続します。
+  - これは standard I/O で会話する judge 用で、special judge とは別です。
+  - `--judge-command` や `--error` とは併用できません。
 - `cplib` 展開が必要な場合
   - `submit.py` などの展開後 artifact を作ってテストします。
   - 自動 submit でもそのテスト済み artifact を使います。
@@ -118,6 +114,8 @@ uv run ct watch
   - `oj submit` の best-effort wrapper です。
 - `uv run ct submit --dry-run`
   - 実際には提出せず、解決した URL とコマンドだけ確認します。
+- `uv run ct submit --watch`
+  - submit 後に最終結果まで待ちます。
 - metadata から task URL を解決し、無ければ標準的な AtCoder URL を推定します。
 - submit 出力から submission URL を検出できた場合、`.ct-submit/latest.json` に保存します。
 
@@ -195,19 +193,31 @@ uv run ct ai solve --allow-ai --test --submit --allow-ai-submit --submit-dry-run
 uv run ct ai solve --allow-ai --test --submit --allow-ai-submit --watch --retry-on-verdict
 ```
 
+contest ルートからまとめて走らせる場合:
+
+```bash
+cd ~/GitHub/competitive-programming/contests/awc001
+uv run ct ai solve --all --allow-ai --test
+uv run ct ai solve --all --allow-ai --test --submit --allow-ai-submit --watch --retry-on-verdict
+```
+
 主な挙動:
 
 - `ct ai solve` は既定で `ai.main.py` を生成し、既存の `main.py` は上書きしません。
 - 生成された `ai.main.py` の先頭には、provider, model, contest, task, 生成時刻などの安全なメタ情報コメントを付けます。
+- AI が `ct-ai-test` を返した場合は、メタ情報の後ろを `#--------------------------------------------` で区切って test directive を保存します。
 - 問題文は `problem.en.md` を優先し、無ければ `problem.ja.md` を読みます。
 - 実行には `--allow-ai` が必須で、`ALLOW-AI-CODEGEN` の入力確認を求めます。
 - submit には `--allow-ai-submit` が追加で必要で、`contest.cp.json` に `ai_policy.submission = "allowed"` が必要です。
 - submit 前には `SUBMIT-AI-TO-ATCODER` の入力確認を求めます。
 - sample test に失敗したときは、その出力を次の prompt に戻して再生成できます。
+- `ct-ai-test` が `mode: float` を宣言した場合は、その誤差を使って自動 test を走らせます。
+- `ct-ai-test` が `mode: special_judge` または `mode: interactive` を宣言した場合は、必要な `spj.py` または `interactive_judge.py` を追加生成してから自動 test を走らせます。
 - 禁止 import などの safety check に失敗した場合も、その内容を返して再生成します。
 - Ollama で生成が timeout した場合は、その時点までの部分出力と timeout 情報を返して再生成します。
 - `--watch --retry-on-verdict` を使うと、提出後に最終 verdict まで待ち、`WA`, `TLE`, `RE` なら hidden judge の結果を返して再生成します。
 - 生成コードには簡易な静的 safety check をかけます。これは補助的な防御であり、完全な sandbox ではありません。
+- `ct ai solve --all` を contest ルートで使うと、既存 task 全体に対して同じ batch AI 実行を行えます。
 
 batch 実行:
 
@@ -221,6 +231,12 @@ uv run ct new awc001 --allow-ai --ai-submission allowed --ai-solve-all --test --
 - `ct new --allow-ai --ai-solve-all --test`
   - sample test と失敗時の再生成まで行います。
 - `ct new --allow-ai --ai-solve-all --test --submit`
+  - submit まで行います。
+- `ct ai solve --all --allow-ai`
+  - contest ルートで既存 task 全体に対して batch AI 生成を走らせます。
+- `ct ai solve --all --allow-ai --test`
+  - sample test と失敗時の再生成まで行います。
+- `ct ai solve --all --allow-ai --test --submit`
   - submit まで行います。
 - task ごとに独立して処理し、失敗した task は記録して次へ進みます。
 
@@ -271,12 +287,34 @@ command = [
   "nvim",
   "-c", "edit {problem_ja_md}",
   "-c", "vsplit {main_py}",
-  "-c", "normal \\\\<Space>tt",
+  "-c", "wincmd l",
+  "-c", "belowright 15split",
+  "-c", "terminal",
+  "-c", "startinsert",
 ]
 print_path = false
+
+[switch]
+default_layout = "nvim_task"
+
+[switch.layouts.nvim_task]
+command = [
+  "nvr",
+  "--servername", "{env:NVIM}",
+  "-cc", "tabonly",
+  "-cc", "tcd {task_dir}",
+  "-cc", "edit {problem_ja_md}",
+  "-cc", "vsplit {main_py}",
+  "-cc", "wincmd l",
+  "-cc", "belowright 15split",
+  "-cc", "terminal",
+  "-cc", "startinsert",
+]
 ```
 
 相対 path は workspace root 基準で解決されます。個別キーは `templates.directory` 配下の同名ファイルより優先されます。
 `[submit]` の既定値は `ct submit` と `ct test --submit` の両方で使われ、CLI で明示した値があればそちらが優先されます。
-open layout の `command` は文字列配列です。使える placeholder は `{contest_dir}`, `{task_dir}`, `{target}`, `{main_py}`, `{problem_ja_md}`, `{problem_en_md}`, `{submit_py}`, `{generator_py}`, `{judge_py}`, `{naive_py}`, `{tester_py}` です。
+`open.default_layout` と `switch.default_layout` を設定すると、それぞれのコマンドで `--layout` を省略できます。
+open / switch layout の `command` は文字列配列です。使える placeholder は `{contest_dir}`, `{task_dir}`, `{target}`, `{main_py}`, `{problem_ja_md}`, `{problem_en_md}`, `{submit_py}`, `{generator_py}`, `{judge_py}`, `{naive_py}`, `{tester_py}`, `{nvim_server}`, `{env:VAR_NAME}` です。
+`ct switch [contest/]label --layout NAME` は既存のエディタセッションを再利用したいとき向けです。Neovim の terminal から使う場合は `{env:NVIM}` を推奨します。`{nvim_server}` も互換目的で引き続き使えます。
 Ollama の reasoning 対応モデルで考え込みが長い場合は、`[ai.ollama] think = false` を明示し、必要なら `ai.request_timeout` を伸ばしてください。
