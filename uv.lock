@@ -175,7 +175,12 @@ source = { editable = "../cplib" }
 [package.metadata]
 
 [package.metadata.requires-dev]
-dev = [{ name = "online-judge-verify-helper", editable = "../verification-helper" }]
+dev = [
+    { name = "autoflake" },
+    { name = "black" },
+    { name = "isort" },
+    { name = "online-judge-verify-helper", editable = "../verification-helper" },
+]
 
 [[package]]
 name = "idna"

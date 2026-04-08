@@ -84,6 +84,29 @@ uv run ct submit
 - `--layout NAME`
   - run a configured editor layout from `contest-tools.toml`
 
+### `ct ahc run`
+
+- `uv run ct ahc run`
+  - run all inputs under `tools/in` for AHC-style tasks
+  - expects the official `tools/` bundle to be unpacked under the task directory
+  - builds or reuses the local `vis` binary and aggregates results into `.ct-ahc/`
+- `uv run ct ahc run --parallel`
+- `uv run ct ahc run --parallel 8`
+  - run AHC inputs concurrently; `--parallel` alone auto-selects a worker count
+- `uv run ct ahc run --objective minimize`
+  - switch best/worst reporting from maximize to minimize
+- `uv run ct ahc run --columns case,score,elapsed,temp,iter`
+  - show extra metrics captured from standard error
+  - print lines such as `ct-ahc: temp=1.25 iter=7` from `main.py`
+- `uv run ct ahc run --web-visualizer-url https://img.atcoder.jp/...`
+  - save a browser-friendly flat output directory under `.ct-ahc/.../web-vis/outputs`
+  - this matches the documented `Select File` flow of the web visualizer
+- `uv run ct ahc run --web-visualizer-url https://img.atcoder.jp/... --open-web-visualizer`
+  - also open the visualizer URL in the default browser
+- AHC batch artifacts
+  - each run writes per-case outputs, visualizer logs, and `summary.json` under `.ct-ahc/runs/...`
+  - `.ct-ahc/latest.json` points to the latest batch summary
+
 ### `ct test`
 
 - `uv run ct test`
@@ -102,6 +125,9 @@ uv run ct submit
   - use `oj test-reactive` to connect your solution to an interactive judge over standard I/O
   - this is different from a special judge
   - it cannot be combined with `--judge-command` or `--error`
+- `uv run ct test --ahc`
+  - compatibility alias for the older AHC batch flow
+  - prefer `ct ahc run` for new AHC work
 - if `cplib` expansion is needed
   - test the expanded artifact such as `submit.py`
   - reuse the tested expanded artifact for auto-submit
@@ -196,6 +222,8 @@ To run the same flow for an existing contest from the contest root:
 ```bash
 cd ~/GitHub/competitive-programming/contests/awc001
 uv run ct ai solve --all --allow-ai --test
+uv run ct ai solve --all --allow-ai --test --parallel
+uv run ct ai solve --all --allow-ai --test --parallel 4
 uv run ct ai solve --all --allow-ai --test --submit --allow-ai-submit --watch --retry-on-verdict
 ```
 
@@ -216,12 +244,15 @@ Main behavior:
 - `--watch --retry-on-verdict` waits for the final verdict and retries on verdicts listed in `ai.submission_retry_verdicts`
 - generated code is checked with a lightweight static safety filter; this is a guardrail, not a full sandbox
 - `ct ai solve --all` runs the same batch AI flow for every existing task when executed from the contest root
+- `--parallel` enables concurrent task processing for batch AI runs; `--parallel` alone auto-selects a worker count, and `--parallel N` uses up to `N` workers
+- Ollama usually benefits little from `--parallel`, but remote providers such as OpenAI can make better use of it
 
 Batch usage:
 
 ```bash
 cd ~/GitHub/competitive-programming/contests
 uv run ct new awc001 --allow-ai --ai-submission allowed --ai-solve-all --test --submit
+uv run ct new awc001 --allow-ai --ai-solve-all --parallel
 ```
 
 - `ct new --allow-ai --ai-solve-all`
@@ -237,6 +268,7 @@ uv run ct new awc001 --allow-ai --ai-submission allowed --ai-solve-all --test --
 - `ct ai solve --all --allow-ai --test --submit`
   - also submit
 - tasks are processed independently, and failures are recorded and skipped
+- `--parallel` is available for both `ct new --ai-solve-all` and `ct ai solve --all`
 
 ## Local Test Suite
 

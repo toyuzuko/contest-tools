@@ -4,6 +4,8 @@ import argparse
 import json
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -211,6 +213,7 @@ def test_new_can_generate_test_and_submit_ai_for_all_created_tasks(
     assert all(args.confirm_submit == "SUBMIT-AI-TO-ATCODER" for args in launched)
     assert all(args.test is True for args in launched)
     assert all(args.submit is True for args in launched)
+    assert all(args.parallel == 1 for args in launched)
 
 
 def test_new_ai_all_requires_allow_ai_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -316,6 +319,64 @@ def test_new_ai_solve_all_continues_after_task_failure_and_reports_summary(
     assert "Skipping B and continuing" in out
     assert "failed: 1" in out
     assert "failed task B: AI solve returned exit code 1" in out
+
+
+def test_new_ai_solve_all_can_run_tasks_in_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, _contest_dir = build_workspace(tmp_path, "awc001")
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(
+        cli,
+        "fetch_contest_metadata",
+        lambda contest_id: (
+            {"id": contest_id, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
+            [
+                {"label": "A", "id": f"{contest_id}_a", "title": "A", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_a"},
+                {"label": "B", "id": f"{contest_id}_b", "title": "B", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_b"},
+            ],
+        ),
+    )
+    monkeypatch.setattr(cli, "write_problem_statements", lambda task_dir, task_url: None)
+    monkeypatch.setattr(cli, "download_task_samples", lambda task_url, task_dir: None)
+
+    def fake_command_ai_solve(args: argparse.Namespace) -> int:
+        nonlocal active, max_active
+        print(f"worker:{Path(args.task_dir).name}")
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return 0
+
+    monkeypatch.setattr(cli, "command_ai_solve", fake_command_ai_solve)
+
+    assert (
+        cli.main(
+            [
+                "new",
+                "awc001",
+                "--allow-ai",
+                "--ai-solve-all",
+                "--parallel",
+                "2",
+                "--ai-confirm-execute-all",
+                "ALLOW-AI-CODEGEN",
+            ]
+        )
+        == 0
+    )
+
+    assert max_active == 2
+    out = capsys.readouterr().out
+    assert "worker:A" in out
+    assert "worker:B" in out
 
 
 def test_ai_solve_uses_absolute_script_path_for_test_from_non_task_cwd(
@@ -1277,6 +1338,282 @@ def test_test_does_not_submit_when_sample_tests_fail(tmp_path: Path, monkeypatch
     assert submitted == []
 
 
+def test_test_can_run_ahc_batch_and_write_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "ahc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('R')\n", encoding="utf-8")
+    input_dir = task_dir / "tools" / "in"
+    input_dir.mkdir(parents=True)
+    (input_dir / "0000.txt").write_text("seed0\n", encoding="utf-8")
+    (input_dir / "0001.txt").write_text("seed1\n", encoding="utf-8")
+
+    visualizer_path = task_dir / "fake-vis.py"
+    visualizer_path.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env python3",
+                "from pathlib import Path",
+                "import sys",
+                "",
+                "score = int(Path(sys.argv[1]).stem) + 1",
+                "Path('vis.html').write_text('<html></html>\\n', encoding='utf-8')",
+                "print(f'Score = {score}')",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    visualizer_path.chmod(0o755)
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "_resolve_ahc_visualizer_binary", lambda tools_dir: visualizer_path)
+
+    assert cli.main(["test", "--ahc", "--parallel", "2", "--no-copy"]) == 0
+
+    out = capsys.readouterr().out
+    assert "AHC summary:" in out
+    assert "total score: 3" in out
+    latest = json.loads((task_dir / ".ct-ahc" / "latest.json").read_text(encoding="utf-8"))
+    summary = json.loads(Path(latest["summary"]).read_text(encoding="utf-8"))
+    assert summary["aggregate"]["succeeded"] == 2
+    assert summary["aggregate"]["failed"] == 0
+    assert summary["aggregate"]["total_score"] == 3.0
+    assert (Path(summary["run_dir"]) / "0000" / "vis.html").is_file()
+
+
+def test_test_ahc_can_run_cases_in_parallel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "ahc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('R')\n", encoding="utf-8")
+    input_dir = task_dir / "tools" / "in"
+    input_dir.mkdir(parents=True)
+    for stem in ["0000", "0001"]:
+        (input_dir / f"{stem}.txt").write_text("seed\n", encoding="utf-8")
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def fake_run_ahc_case(
+        *,
+        index: int,
+        input_path: Path,
+        task_dir: Path,
+        script_path: Path,
+        visualizer_path: Path,
+        run_dir: Path,
+        timeout: float,
+        metric_prefix: str,
+        web_visualizer_outputs_dir: Path | None,
+    ):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return cli._AHCTestCaseResult(
+            index=index,
+            case_name=input_path.stem,
+            input_path=str(input_path),
+            output_path=str(run_dir / input_path.stem / "out.txt"),
+            score=float(index + 1),
+            score_text=str(index + 1),
+            elapsed_seconds=0.05,
+            succeeded=True,
+            detail="",
+            stderr_path=None,
+            visualizer_log_path=None,
+            html_path=None,
+            web_visualizer_output_path=None,
+            metrics={},
+        )
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "_resolve_ahc_visualizer_binary", lambda tools_dir: task_dir / "fake-vis")
+    monkeypatch.setattr(cli, "_run_ahc_case", fake_run_ahc_case)
+
+    assert cli.main(["test", "--ahc", "--parallel", "2", "--no-copy"]) == 0
+    assert max_active == 2
+
+
+def test_test_ahc_can_trigger_submit_after_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "ahc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("from cplib.foo import bar\n", encoding="utf-8")
+    input_dir = task_dir / "tools" / "in"
+    input_dir.mkdir(parents=True)
+    (input_dir / "0000.txt").write_text("seed0\n", encoding="utf-8")
+
+    submitted: list[argparse.Namespace] = []
+    tested_scripts: list[Path] = []
+
+    def fake_command_expand(args: argparse.Namespace) -> int:
+        Path(args.output).write_text("print('expanded')\n", encoding="utf-8")
+        return 0
+
+    def fake_run_ahc_batch_test(args: argparse.Namespace, *, task_dir: Path, script_path: Path) -> int:
+        tested_scripts.append(script_path)
+        return 0
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "command_expand", fake_command_expand)
+    monkeypatch.setattr(cli, "_run_ahc_batch_test", fake_run_ahc_batch_test)
+    monkeypatch.setattr(cli, "command_submit", lambda args: submitted.append(args) or 0)
+
+    assert cli.main(["test", "--ahc", "--submit", "--submit-dry-run", "--no-copy"]) == 0
+
+    out = capsys.readouterr().out
+    assert "AHC batch completed without failures; invoking submit flow" in out
+    assert tested_scripts == [task_dir / "submit.py"]
+    assert submitted[0].script == "submit.py"
+    assert submitted[0].dry_run is True
+
+
+def test_test_ahc_conflicts_with_special_judge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "ahc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    monkeypatch.chdir(task_dir)
+
+    with pytest.raises(SystemExit, match="`ct test --ahc` cannot be used with --judge-command"):
+        cli.main(["test", "--ahc", "--judge-command", "./spj.py"])
+
+
+def test_ahc_run_can_show_custom_metrics_and_minimize_objective(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "ahc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text(
+        "\n".join(
+            [
+                "import sys",
+                "print('R')",
+                "print('ct-ahc: temp=1.25 iter=7', file=sys.stderr)",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    input_dir = task_dir / "tools" / "in"
+    input_dir.mkdir(parents=True)
+    (input_dir / "0000.txt").write_text("seed0\n", encoding="utf-8")
+    (input_dir / "0001.txt").write_text("seed1\n", encoding="utf-8")
+
+    visualizer_path = task_dir / "fake-vis.py"
+    visualizer_path.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env python3",
+                "from pathlib import Path",
+                "import sys",
+                "",
+                "scores = {'0000': 10, '0001': 2}",
+                "stem = Path(sys.argv[1]).stem",
+                "Path('vis.html').write_text('<html></html>\\n', encoding='utf-8')",
+                "print(f\"Score = {scores[stem]}\")",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    visualizer_path.chmod(0o755)
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "_resolve_ahc_visualizer_binary", lambda tools_dir: visualizer_path)
+
+    assert (
+        cli.main(
+            [
+                "ahc",
+                "run",
+                "--objective",
+                "minimize",
+                "--columns",
+                "case,score,elapsed,temp,iter",
+                "--web-visualizer-url",
+                "https://example.com/vis",
+                "--no-copy",
+            ]
+        )
+        == 0
+    )
+
+    out = capsys.readouterr().out
+    assert "AHC results:" in out
+    assert "temp" in out
+    assert "iter" in out
+    assert "objective: minimize" in out
+    assert "best: 0001 (2)" in out
+    latest = json.loads((task_dir / ".ct-ahc" / "latest.json").read_text(encoding="utf-8"))
+    summary = json.loads(Path(latest["summary"]).read_text(encoding="utf-8"))
+    assert summary["objective"] == "minimize"
+    assert summary["web_visualizer_url"] == "https://example.com/vis"
+    assert summary["cases"][0]["metrics"] == {"temp": "1.25", "iter": "7"}
+    assert Path(summary["web_visualizer_outputs_dir"]).joinpath("0000.txt").is_file()
+
+
+def test_ahc_run_can_open_web_visualizer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _workspace, contest_dir = build_workspace(tmp_path, "ahc999")
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    (task_dir / "main.py").write_text("print('R')\n", encoding="utf-8")
+    input_dir = task_dir / "tools" / "in"
+    input_dir.mkdir(parents=True)
+    (input_dir / "0000.txt").write_text("seed0\n", encoding="utf-8")
+
+    visualizer_path = task_dir / "fake-vis.py"
+    visualizer_path.write_text(
+        "\n".join(
+            [
+                "#!/usr/bin/env python3",
+                "from pathlib import Path",
+                "import sys",
+                "",
+                "Path('vis.html').write_text('<html></html>\\n', encoding='utf-8')",
+                "print('Score = 1')",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    visualizer_path.chmod(0o755)
+
+    opened: list[tuple[str, int]] = []
+
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "_resolve_ahc_visualizer_binary", lambda tools_dir: visualizer_path)
+    monkeypatch.setattr(cli.webbrowser, "open", lambda url, new=0: opened.append((url, new)) or True)
+
+    assert (
+        cli.main(
+            [
+                "ahc",
+                "run",
+                "--web-visualizer-url",
+                "https://example.com/vis",
+                "--open-web-visualizer",
+                "--no-copy",
+            ]
+        )
+        == 0
+    )
+
+    assert opened == [("https://example.com/vis", 2)]
+
+
 def test_auth_check_delegates_to_oj_login_check(monkeypatch: pytest.MonkeyPatch) -> None:
     executed: list[list[str]] = []
     monkeypatch.setattr(cli, "run_passthrough", lambda cmd, cwd=None: executed.append(cmd) or 0)
@@ -1430,6 +1767,60 @@ def test_ai_solve_all_can_run_batch_from_contest_dir(
     assert "=== AI Batch Start: B (generate/test) ===" in out
     assert "AI batch summary for awc001:" in out
     assert [Path(args.script).parent.name for args in tested] == ["A", "B"]
+
+
+def test_ai_solve_all_can_run_in_parallel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace, contest_dir = build_workspace(tmp_path, "awc001")
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    for label in ["A", "B"]:
+        task_dir = contest_dir / label
+        task_dir.mkdir(parents=True)
+        (task_dir / "problem.en.md").write_text("# problem\n", encoding="utf-8")
+    (workspace / "contest-tools.toml").write_text("[ai]\ndefault_provider = \"openai\"\n", encoding="utf-8")
+    write_json(
+        contest_dir / "contest.cp.json",
+        {
+            "contest": {"id": "awc001", "source": "contest-tools"},
+            "tasks": [
+                {"label": "A", "directory": {"path": "A", "testdir": "test", "submit": "main.py"}},
+                {"label": "B", "directory": {"path": "B", "testdir": "test", "submit": "main.py"}},
+            ],
+        },
+    )
+
+    monkeypatch.chdir(contest_dir)
+
+    def fake_generate_solution(provider, model, prompt, config):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return ai.AIResponse(text="print('ok')\n")
+
+    monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
+
+    assert (
+        cli.main(
+            [
+                "ai",
+                "solve",
+                "--all",
+                "--allow-ai",
+                "--parallel",
+                "2",
+                "--confirm-execute",
+                "ALLOW-AI-CODEGEN",
+            ]
+        )
+        == 0
+    )
+
+    assert max_active == 2
 
 
 def test_ai_solve_all_submit_requires_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

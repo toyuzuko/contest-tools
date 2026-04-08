@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import importlib.util
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import webbrowser
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 
 from contest_tools.ai import (
@@ -251,6 +258,9 @@ def _build_open_layout_context(contest_dir: Path, task_dir: Path, target: Path) 
 
 
 _LAYOUT_PLACEHOLDER_PATTERN = re.compile(r"\{([^{}]+)\}")
+_AHC_SCORE_PATTERN = re.compile(r"Score\s*=\s*([+-]?(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))")
+_AHC_METRIC_PREFIX = "ct-ahc:"
+_AHC_DEFAULT_COLUMNS = ("case", "score", "elapsed")
 
 
 def _expand_layout_part(part: str, context: dict[str, str]) -> str:
@@ -385,6 +395,7 @@ def _run_ai_batch_for_tasks(
     submit_yes: bool | None,
     submit_guess: bool | None,
     submit_dry_run: bool,
+    parallel: int,
 ) -> tuple[int, list[tuple[str, str]]]:
     mode_parts = ["generate"]
     if test:
@@ -392,63 +403,92 @@ def _run_ai_batch_for_tasks(
     if submit:
         mode_parts.append("submit")
 
-    succeeded_tasks: list[str] = []
-    failed_tasks: list[tuple[str, str]] = []
-    for task_dir in task_dirs:
-        print()
-        print(f"=== AI Batch Start: {task_dir.name} ({'/'.join(mode_parts)}) ===")
-        ai_args = argparse.Namespace(
-            task_dir=str(task_dir),
-            provider=provider,
-            model=model,
-            output=output,
-            allow_ai=True,
-            confirm_execute=EXECUTION_CONFIRMATION,
-            test=test,
-            submit=submit,
-            allow_ai_submit=allow_ai_submit,
-            confirm_submit=SUBMISSION_CONFIRMATION if submit else None,
-            error=error,
-            timeout=timeout,
-            watch=watch,
-            retry_on_verdict=retry_on_verdict,
-            watch_interval=watch_interval,
-            expand_output=expand_output,
-            copy=copy,
-            submit_url=submit_url,
-            submit_language=submit_language,
-            submit_python_version=submit_python_version,
-            submit_python_interpreter=submit_python_interpreter,
-            submit_wait=submit_wait,
-            submit_open=submit_open,
-            submit_yes=submit_yes,
-            submit_guess=submit_guess,
-            submit_dry_run=submit_dry_run,
-            all=False,
-            contest_dir=None,
-        )
+    max_workers = _resolve_ai_batch_parallelism(parallel, task_count=len(task_dirs))
+    results: list[_AIBatchTaskResult] = []
+    if max_workers == 1:
+        for index, task_dir in enumerate(task_dirs):
+            result = _run_ai_batch_task(
+                index=index,
+                task_dir=task_dir,
+                mode_label="/".join(mode_parts),
+                provider=provider,
+                model=model,
+                output=output,
+                test=test,
+                submit=submit,
+                watch=watch,
+                retry_on_verdict=retry_on_verdict,
+                watch_interval=watch_interval,
+                allow_ai_submit=allow_ai_submit,
+                error=error,
+                timeout=timeout,
+                expand_output=expand_output,
+                copy=copy,
+                submit_url=submit_url,
+                submit_language=submit_language,
+                submit_python_version=submit_python_version,
+                submit_python_interpreter=submit_python_interpreter,
+                submit_wait=submit_wait,
+                submit_open=submit_open,
+                submit_yes=submit_yes,
+                submit_guess=submit_guess,
+                submit_dry_run=submit_dry_run,
+            )
+            print(result.log, end="")
+            results.append(result)
+    else:
+        original_stdout = sys.stdout
+        original_stderr = sys.stderr
+        stdout_proxy = _ThreadLocalTextStreamProxy(original_stdout)
+        stderr_proxy = _ThreadLocalTextStreamProxy(original_stderr)
+        sys.stdout = stdout_proxy
+        sys.stderr = stderr_proxy
         try:
-            result = command_ai_solve(ai_args)
-            if result != 0:
-                failed_tasks.append((task_dir.name, f"AI solve returned exit code {result}"))
-                print(f"=== AI Batch Failed: {task_dir.name} ===")
-                print(f"AI solve returned exit code {result}")
-                print(f"Skipping {task_dir.name} and continuing")
-                continue
-            succeeded_tasks.append(task_dir.name)
-            print(f"=== AI Batch Success: {task_dir.name} ===")
-        except subprocess.CalledProcessError as exc:
-            detail = exc.output.strip() if isinstance(exc.output, str) and exc.output.strip() else str(exc)
-            failed_tasks.append((task_dir.name, detail))
-            print(f"=== AI Batch Failed: {task_dir.name} ===")
-            print(detail)
-            print(f"Skipping {task_dir.name} and continuing")
-        except SystemExit as exc:
-            detail = str(exc) or f"SystemExit({exc.code})"
-            failed_tasks.append((task_dir.name, detail))
-            print(f"=== AI Batch Failed: {task_dir.name} ===")
-            print(detail)
-            print(f"Skipping {task_dir.name} and continuing")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(
+                        _run_ai_batch_task,
+                        index=index,
+                        task_dir=task_dir,
+                        mode_label="/".join(mode_parts),
+                        provider=provider,
+                        model=model,
+                        output=output,
+                        test=test,
+                        submit=submit,
+                        watch=watch,
+                        retry_on_verdict=retry_on_verdict,
+                        watch_interval=watch_interval,
+                        allow_ai_submit=allow_ai_submit,
+                        error=error,
+                        timeout=timeout,
+                        expand_output=expand_output,
+                        copy=copy,
+                        submit_url=submit_url,
+                        submit_language=submit_language,
+                        submit_python_version=submit_python_version,
+                        submit_python_interpreter=submit_python_interpreter,
+                        submit_wait=submit_wait,
+                        submit_open=submit_open,
+                        submit_yes=submit_yes,
+                        submit_guess=submit_guess,
+                        submit_dry_run=submit_dry_run,
+                        stdout_proxy=stdout_proxy,
+                        stderr_proxy=stderr_proxy,
+                    )
+                    for index, task_dir in enumerate(task_dirs)
+                ]
+                for future in concurrent.futures.as_completed(futures):
+                    result = future.result()
+                    print(result.log, end="")
+                    results.append(result)
+        finally:
+            sys.stdout = original_stdout
+            sys.stderr = original_stderr
+
+    results.sort(key=lambda result: result.index)
+    succeeded_tasks = [result.task_name for result in results if result.succeeded]
+    failed_tasks = [(result.task_name, result.detail) for result in results if not result.succeeded]
 
     print()
     print(f"AI batch summary for {contest_id}:")
@@ -462,6 +502,263 @@ def _run_ai_batch_for_tasks(
             print(f"  failed task {task_name}: {first_line}")
         print("Some tasks failed and were skipped")
     return (1 if failed_tasks else 0), failed_tasks
+
+
+@dataclass(frozen=True)
+class _AIBatchTaskResult:
+    index: int
+    task_name: str
+    succeeded: bool
+    detail: str
+    log: str
+
+
+class _ThreadLocalTextStreamProxy:
+    def __init__(self, default_stream) -> None:
+        self._default_stream = default_stream
+        self._local = threading.local()
+
+    def push_target(self, stream) -> None:
+        stack = getattr(self._local, "stack", None)
+        if stack is None:
+            stack = []
+            self._local.stack = stack
+        stack.append(stream)
+
+    def pop_target(self) -> None:
+        stack = getattr(self._local, "stack", None)
+        if stack:
+            stack.pop()
+
+    def _target(self):
+        stack = getattr(self._local, "stack", None)
+        if stack:
+            return stack[-1]
+        return self._default_stream
+
+    def write(self, data: str) -> int:
+        return self._target().write(data)
+
+    def flush(self) -> None:
+        self._target().flush()
+
+    def isatty(self) -> bool:
+        target = self._target()
+        isatty = getattr(target, "isatty", None)
+        if callable(isatty):
+            return bool(isatty())
+        return False
+
+    @property
+    def encoding(self):
+        return getattr(self._default_stream, "encoding", None)
+
+    def __getattr__(self, name: str):
+        return getattr(self._default_stream, name)
+
+
+@contextmanager
+def _capture_thread_output(stdout_proxy: _ThreadLocalTextStreamProxy, stderr_proxy: _ThreadLocalTextStreamProxy):
+    buffer = StringIO()
+    stdout_proxy.push_target(buffer)
+    stderr_proxy.push_target(buffer)
+    try:
+        yield buffer
+    finally:
+        stderr_proxy.pop_target()
+        stdout_proxy.pop_target()
+
+
+def _resolve_ai_batch_parallelism(parallel: int, *, task_count: int) -> int:
+    if parallel < 0:
+        raise SystemExit("--parallel must be 0 or greater")
+    if task_count <= 1:
+        return 1
+    if parallel == 0:
+        cpu_count = os.cpu_count() or 1
+        return max(1, min(task_count, cpu_count))
+    return max(1, min(task_count, parallel))
+
+
+def _build_ai_batch_args(
+    *,
+    task_dir: Path,
+    provider: str | None,
+    model: str | None,
+    output: str | None,
+    test: bool,
+    submit: bool,
+    watch: bool,
+    retry_on_verdict: bool,
+    watch_interval: float | None,
+    allow_ai_submit: bool,
+    error: str | None,
+    timeout: float,
+    expand_output: str,
+    copy: bool,
+    submit_url: str | None,
+    submit_language: str | None,
+    submit_python_version: str | None,
+    submit_python_interpreter: str | None,
+    submit_wait: float | None,
+    submit_open: bool | None,
+    submit_yes: bool | None,
+    submit_guess: bool | None,
+    submit_dry_run: bool,
+    parallel: int = 1,
+) -> argparse.Namespace:
+    return argparse.Namespace(
+        task_dir=str(task_dir),
+        provider=provider,
+        model=model,
+        output=output,
+        allow_ai=True,
+        confirm_execute=EXECUTION_CONFIRMATION,
+        test=test,
+        submit=submit,
+        allow_ai_submit=allow_ai_submit,
+        confirm_submit=SUBMISSION_CONFIRMATION if submit else None,
+        error=error,
+        timeout=timeout,
+        watch=watch,
+        retry_on_verdict=retry_on_verdict,
+        watch_interval=watch_interval,
+        expand_output=expand_output,
+        copy=copy,
+        submit_url=submit_url,
+        submit_language=submit_language,
+        submit_python_version=submit_python_version,
+        submit_python_interpreter=submit_python_interpreter,
+        submit_wait=submit_wait,
+        submit_open=submit_open,
+        submit_yes=submit_yes,
+        submit_guess=submit_guess,
+        submit_dry_run=submit_dry_run,
+        parallel=parallel,
+        all=False,
+        contest_dir=None,
+    )
+
+
+def _run_ai_batch_task(
+    *,
+    index: int,
+    task_dir: Path,
+    mode_label: str,
+    provider: str | None,
+    model: str | None,
+    output: str | None,
+    test: bool,
+    submit: bool,
+    watch: bool,
+    retry_on_verdict: bool,
+    watch_interval: float | None,
+    allow_ai_submit: bool,
+    error: str | None,
+    timeout: float,
+    expand_output: str,
+    copy: bool,
+    submit_url: str | None,
+    submit_language: str | None,
+    submit_python_version: str | None,
+    submit_python_interpreter: str | None,
+    submit_wait: float | None,
+    submit_open: bool | None,
+    submit_yes: bool | None,
+    submit_guess: bool | None,
+    submit_dry_run: bool,
+    stdout_proxy: _ThreadLocalTextStreamProxy | None = None,
+    stderr_proxy: _ThreadLocalTextStreamProxy | None = None,
+) -> _AIBatchTaskResult:
+    buffer = StringIO()
+    if stdout_proxy is not None and stderr_proxy is not None:
+        capture_context = _capture_thread_output(stdout_proxy, stderr_proxy)
+    else:
+        capture_context = nullcontext(buffer)
+    with capture_context as captured_buffer:
+        buffer = captured_buffer
+        redirect_context = nullcontext()
+        if stdout_proxy is None or stderr_proxy is None:
+            redirect_context = redirect_stdout(buffer)
+        with redirect_context:
+            stderr_context = nullcontext()
+            if stdout_proxy is None or stderr_proxy is None:
+                stderr_context = redirect_stderr(buffer)
+            with stderr_context:
+                print()
+                print(f"=== AI Batch Start: {task_dir.name} ({mode_label}) ===")
+                ai_args = _build_ai_batch_args(
+                    task_dir=task_dir,
+                    provider=provider,
+                    model=model,
+                    output=output,
+                    test=test,
+                    submit=submit,
+                    watch=watch,
+                    retry_on_verdict=retry_on_verdict,
+                    watch_interval=watch_interval,
+                    allow_ai_submit=allow_ai_submit,
+                    error=error,
+                    timeout=timeout,
+                    expand_output=expand_output,
+                    copy=copy,
+                    submit_url=submit_url,
+                    submit_language=submit_language,
+                    submit_python_version=submit_python_version,
+                    submit_python_interpreter=submit_python_interpreter,
+                    submit_wait=submit_wait,
+                    submit_open=submit_open,
+                    submit_yes=submit_yes,
+                    submit_guess=submit_guess,
+                    submit_dry_run=submit_dry_run,
+                    parallel=1,
+                )
+                try:
+                    result = command_ai_solve(ai_args)
+                    if result != 0:
+                        detail = f"AI solve returned exit code {result}"
+                        print(f"=== AI Batch Failed: {task_dir.name} ===")
+                        print(detail)
+                        print(f"Skipping {task_dir.name} and continuing")
+                        return _AIBatchTaskResult(
+                            index=index,
+                            task_name=task_dir.name,
+                            succeeded=False,
+                            detail=detail,
+                            log=buffer.getvalue(),
+                        )
+                    print(f"=== AI Batch Success: {task_dir.name} ===")
+                    return _AIBatchTaskResult(
+                        index=index,
+                        task_name=task_dir.name,
+                        succeeded=True,
+                        detail="",
+                        log=buffer.getvalue(),
+                    )
+                except subprocess.CalledProcessError as exc:
+                    detail = exc.output.strip() if isinstance(exc.output, str) and exc.output.strip() else str(exc)
+                    print(f"=== AI Batch Failed: {task_dir.name} ===")
+                    print(detail)
+                    print(f"Skipping {task_dir.name} and continuing")
+                    return _AIBatchTaskResult(
+                        index=index,
+                        task_name=task_dir.name,
+                        succeeded=False,
+                        detail=detail,
+                        log=buffer.getvalue(),
+                    )
+                except SystemExit as exc:
+                    detail = str(exc) or f"SystemExit({exc.code})"
+                    print(f"=== AI Batch Failed: {task_dir.name} ===")
+                    print(detail)
+                    print(f"Skipping {task_dir.name} and continuing")
+                    return _AIBatchTaskResult(
+                        index=index,
+                        task_name=task_dir.name,
+                        succeeded=False,
+                        detail=detail,
+                        log=buffer.getvalue(),
+                    )
 
 
 def command_new(args: argparse.Namespace) -> int:
@@ -581,6 +878,7 @@ def command_new(args: argparse.Namespace) -> int:
             submit_yes=None,
             submit_guess=None,
             submit_dry_run=False,
+            parallel=args.parallel,
         )
 
     print(f"Created scaffold for {contest_id} in {contest_dir}")
@@ -1028,17 +1326,674 @@ def resolve_submit_settings(task_dir: Path, args: argparse.Namespace) -> dict[st
     }
 
 
-def command_test(args: argparse.Namespace) -> int:
+@dataclass(frozen=True)
+class _AHCTestCaseResult:
+    index: int
+    case_name: str
+    input_path: str
+    output_path: str
+    score: float | None
+    score_text: str | None
+    elapsed_seconds: float
+    succeeded: bool
+    detail: str
+    stderr_path: str | None
+    visualizer_log_path: str | None
+    html_path: str | None
+    web_visualizer_output_path: str | None
+    metrics: dict[str, str]
+
+
+def _resolve_ahc_task_dir(*, start: Path, script_path: Path, explicit: str | None, command_label: str) -> Path:
+    if explicit is not None:
+        return require_task_dir(start, explicit)
+
+    task_dir = find_task_dir(script_path.parent)
+    if task_dir is None:
+        task_dir = find_task_dir(start)
+    if task_dir is None:
+        raise SystemExit(f"`{command_label}` requires a task directory under contests/<contest>/<task>/ or --task-dir")
+    return task_dir
+
+
+def _resolve_ahc_tools_dir(task_dir: Path, raw: str) -> Path:
+    tools_dir = Path(raw).expanduser()
+    if not tools_dir.is_absolute():
+        tools_dir = task_dir / tools_dir
+    tools_dir = tools_dir.resolve()
+    if not tools_dir.is_dir():
+        raise SystemExit(f"AHC tools directory not found: {tools_dir}")
+    return tools_dir
+
+
+def _resolve_ahc_input_dir(task_dir: Path, tools_dir: Path, raw: str | None) -> Path:
+    if raw is None:
+        input_dir = tools_dir / "in"
+    else:
+        input_dir = Path(raw).expanduser()
+        if not input_dir.is_absolute():
+            input_dir = tools_dir / input_dir
+    input_dir = input_dir.resolve()
+    if not input_dir.is_dir():
+        raise SystemExit(f"AHC input directory not found: {input_dir}")
+    return input_dir
+
+
+def _resolve_ahc_output_dir(task_dir: Path, raw: str | None) -> Path:
+    if raw is not None:
+        output_dir = Path(raw).expanduser()
+        if not output_dir.is_absolute():
+            output_dir = task_dir / output_dir
+        return output_dir.resolve()
+
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    milliseconds = int((time.time() % 1) * 1000)
+    return (task_dir / ".ct-ahc" / "runs" / f"{timestamp}-{milliseconds:03d}").resolve()
+
+
+def _resolve_ahc_visualizer_binary(tools_dir: Path) -> Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    candidates = [
+        tools_dir / "target" / "release" / f"vis{suffix}",
+        tools_dir / f"vis{suffix}",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise SystemExit(
+            "failed to locate AHC visualizer; expected tools/target/release/vis or tools/vis, or install cargo to build it"
+        )
+    if not (tools_dir / "Cargo.toml").is_file():
+        raise SystemExit(f"AHC tools directory does not contain Cargo.toml: {tools_dir}")
+
+    run_checked([cargo, "build", "-r", "--bin", "vis"], cwd=tools_dir)
+    built = tools_dir / "target" / "release" / f"vis{suffix}"
+    if not built.is_file():
+        raise SystemExit(f"failed to build AHC visualizer binary: {built}")
+    return built.resolve()
+
+
+def _extract_ahc_score(output: str) -> tuple[str, float] | None:
+    match = _AHC_SCORE_PATTERN.search(output)
+    if match is None:
+        return None
+    score_text = match.group(1)
+    return score_text, float(score_text)
+
+
+def _normalize_ahc_objective(raw: str) -> str:
+    normalized = raw.strip().lower()
+    mapping = {
+        "max": "maximize",
+        "maximize": "maximize",
+        "min": "minimize",
+        "minimize": "minimize",
+    }
+    objective = mapping.get(normalized)
+    if objective is None:
+        raise SystemExit(f"invalid AHC objective: {raw}")
+    return objective
+
+
+def _parse_ahc_metrics(stderr_text: str, *, prefix: str) -> dict[str, str]:
+    metrics: dict[str, str] = {}
+    if not prefix:
+        return metrics
+
+    for line in stderr_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(prefix):
+            continue
+        payload = stripped[len(prefix) :].strip()
+        if not payload:
+            continue
+        for token in shlex.split(payload):
+            key, separator, value = token.partition("=")
+            if not separator or not key:
+                continue
+            metrics[key] = value
+    return metrics
+
+
+def _resolve_ahc_columns(raw: str | None) -> list[str]:
+    if raw is None:
+        return list(_AHC_DEFAULT_COLUMNS)
+
+    columns: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        column = part.strip()
+        if not column or column in seen:
+            continue
+        seen.add(column)
+        columns.append(column)
+    if not columns:
+        raise SystemExit("--columns must not be empty")
+    return columns
+
+
+def _format_ahc_elapsed(seconds: float) -> str:
+    return f"{seconds:.3f}s"
+
+
+def _format_ahc_score(score: float) -> str:
+    if score.is_integer():
+        return str(int(score))
+    return f"{score:.6f}".rstrip("0").rstrip(".")
+
+
+def _format_ahc_score_text(result: _AHCTestCaseResult) -> str:
+    if result.score is None:
+        return "FAIL" if not result.succeeded else "-"
+    return result.score_text or _format_ahc_score(result.score)
+
+
+def _ahc_column_value(result: _AHCTestCaseResult, column: str) -> str:
+    if column == "case":
+        return result.case_name
+    if column == "status":
+        return "ok" if result.succeeded else "failed"
+    if column == "score":
+        return _format_ahc_score_text(result)
+    if column == "elapsed":
+        return _format_ahc_elapsed(result.elapsed_seconds)
+    if column == "detail":
+        return result.detail
+    if column == "input":
+        return result.input_path
+    if column == "output":
+        return result.output_path
+    return result.metrics.get(column, "")
+
+
+def _ahc_column_is_numeric(column: str, values: list[str]) -> bool:
+    if column in {"score", "elapsed"}:
+        return True
+    non_empty = [value for value in values if value]
+    if not non_empty:
+        return False
+    return all(_AHC_SCORE_PATTERN.fullmatch(value) is not None for value in non_empty)
+
+
+def _render_ahc_result_table(results: list[_AHCTestCaseResult], columns: list[str]) -> str:
+    rows = [{column: _ahc_column_value(result, column) for column in columns} for result in results]
+    widths = {column: max(len(column), *(len(row[column]) for row in rows)) for column in columns}
+    right_aligned = {column for column in columns if _ahc_column_is_numeric(column, [row[column] for row in rows])}
+
+    def format_cell(column: str, value: str) -> str:
+        width = widths[column]
+        if column in right_aligned:
+            return value.rjust(width)
+        return value.ljust(width)
+
+    lines = [
+        "  ".join(format_cell(column, column) for column in columns),
+        "  ".join("-" * widths[column] for column in columns),
+    ]
+    for row in rows:
+        lines.append("  ".join(format_cell(column, row[column]) for column in columns))
+    return "\n".join(lines)
+
+
+def _select_ahc_best_and_worst(
+    results: list[_AHCTestCaseResult], *, objective: str
+) -> tuple[_AHCTestCaseResult, _AHCTestCaseResult]:
+    if objective == "maximize":
+        best = max(results, key=lambda result: result.score if result.score is not None else float("-inf"))
+        worst = min(results, key=lambda result: result.score if result.score is not None else float("inf"))
+    else:
+        best = min(results, key=lambda result: result.score if result.score is not None else float("inf"))
+        worst = max(results, key=lambda result: result.score if result.score is not None else float("-inf"))
+    return best, worst
+
+
+def _prepare_ahc_web_visualizer_outputs_dir(run_dir: Path) -> Path:
+    outputs_dir = run_dir / "web-vis" / "outputs"
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+    return outputs_dir
+
+
+def _write_ahc_web_visualizer_note(run_dir: Path, *, url: str | None, outputs_dir: Path) -> Path:
+    note_path = run_dir / "web-vis" / "README.txt"
+    lines = [
+        "AHC web visualizer helper",
+        "",
+        f"Outputs directory: {outputs_dir}",
+        "",
+        "Current AtCoder web visualizers usually support either pasting output or selecting a directory with 'Select File'.",
+        "The generated output files are named after the seed/case so the visualizer can switch seeds automatically.",
+    ]
+    if url is not None:
+        lines.extend(["", f"Visualizer URL: {url}"])
+    note_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return note_path
+
+
+def _open_ahc_web_visualizer(url: str) -> None:
+    if not webbrowser.open(url, new=2):
+        print(f"Warning: failed to open web visualizer: {url}")
+
+
+def _run_ahc_case(
+    *,
+    index: int,
+    input_path: Path,
+    task_dir: Path,
+    script_path: Path,
+    visualizer_path: Path,
+    run_dir: Path,
+    timeout: float,
+    metric_prefix: str,
+    web_visualizer_outputs_dir: Path | None,
+) -> _AHCTestCaseResult:
+    case_name = input_path.stem
+    case_dir = run_dir / case_name
+    case_dir.mkdir(parents=True, exist_ok=True)
+    output_path = case_dir / "out.txt"
+    stderr_path = case_dir / "stderr.txt"
+    visualizer_log_path = case_dir / "vis.stdout.txt"
+    html_path = case_dir / "vis.html"
+
+    def build_result(
+        *,
+        succeeded: bool,
+        detail: str,
+        elapsed_seconds: float,
+        score: float | None = None,
+        score_text: str | None = None,
+        stderr_text: str | None = None,
+        visualizer_output: str | None = None,
+    ) -> _AHCTestCaseResult:
+        metrics = _parse_ahc_metrics(stderr_text or "", prefix=metric_prefix)
+        if stderr_text is not None:
+            stderr_path.write_text(stderr_text, encoding="utf-8")
+        if visualizer_output is not None:
+            visualizer_log_path.write_text(visualizer_output, encoding="utf-8")
+        web_visualizer_output_path: str | None = None
+        if web_visualizer_outputs_dir is not None and output_path.is_file():
+            destination = web_visualizer_outputs_dir / f"{case_name}.txt"
+            shutil.copyfile(output_path, destination)
+            web_visualizer_output_path = str(destination)
+        return _AHCTestCaseResult(
+            index=index,
+            case_name=case_name,
+            input_path=str(input_path),
+            output_path=str(output_path),
+            score=score,
+            score_text=score_text,
+            elapsed_seconds=elapsed_seconds,
+            succeeded=succeeded,
+            detail=detail,
+            stderr_path=str(stderr_path) if stderr_text is not None else None,
+            visualizer_log_path=str(visualizer_log_path) if visualizer_output is not None else None,
+            html_path=str(html_path) if html_path.is_file() else None,
+            web_visualizer_output_path=web_visualizer_output_path,
+            metrics=metrics,
+        )
+
+    started_at = time.perf_counter()
+    try:
+        with input_path.open("r", encoding="utf-8") as input_fh, output_path.open("w", encoding="utf-8") as output_fh:
+            solution = subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=task_dir,
+                stdin=input_fh,
+                stdout=output_fh,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+    except subprocess.TimeoutExpired as exc:
+        elapsed = time.perf_counter() - started_at
+        stderr_text = exc.stderr if isinstance(exc.stderr, str) else None
+        return build_result(
+            succeeded=False,
+            detail=f"solution timed out after {timeout:.3f}s",
+            elapsed_seconds=elapsed,
+            stderr_text=stderr_text,
+        )
+
+    elapsed = time.perf_counter() - started_at
+    stderr_text = solution.stderr or ""
+    if solution.returncode != 0:
+        return build_result(
+            succeeded=False,
+            detail=f"solution exited with code {solution.returncode}",
+            elapsed_seconds=elapsed,
+            stderr_text=stderr_text,
+        )
+
+    visualizer = subprocess.run(
+        [str(visualizer_path), str(input_path), str(output_path)],
+        cwd=case_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    elapsed = time.perf_counter() - started_at
+    visualizer_output = visualizer.stdout or ""
+    if visualizer.returncode != 0:
+        return build_result(
+            succeeded=False,
+            detail=f"visualizer exited with code {visualizer.returncode}",
+            elapsed_seconds=elapsed,
+            stderr_text=stderr_text,
+            visualizer_output=visualizer_output,
+        )
+
+    parsed = _extract_ahc_score(visualizer_output)
+    if parsed is None:
+        return build_result(
+            succeeded=False,
+            detail="failed to parse score from visualizer output",
+            elapsed_seconds=elapsed,
+            stderr_text=stderr_text,
+            visualizer_output=visualizer_output,
+        )
+
+    score_text, score = parsed
+    return build_result(
+        succeeded=True,
+        detail="",
+        elapsed_seconds=elapsed,
+        score=score,
+        score_text=score_text,
+        stderr_text=stderr_text,
+        visualizer_output=visualizer_output,
+    )
+
+
+def _write_ahc_latest_state(task_dir: Path, *, run_dir: Path, summary_path: Path) -> None:
+    latest_path = task_dir / ".ct-ahc" / "latest.json"
+    latest_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(
+        latest_path,
+        {
+            "mode": "ahc",
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "run_dir": str(run_dir),
+            "summary": str(summary_path),
+        },
+    )
+
+
+def _run_ahc_batch_test(args: argparse.Namespace, *, task_dir: Path, script_path: Path) -> int:
+    tools_dir_arg = getattr(args, "tools_dir", getattr(args, "ahc_tools_dir", "tools"))
+    input_dir_arg = getattr(args, "input_dir", getattr(args, "ahc_input_dir", None))
+    output_dir_arg = getattr(args, "run_dir", getattr(args, "ahc_output_dir", None))
+    objective = _normalize_ahc_objective(getattr(args, "objective", "maximize"))
+    columns = _resolve_ahc_columns(getattr(args, "columns", None))
+    metric_prefix = getattr(args, "metric_prefix", _AHC_METRIC_PREFIX)
+    web_visualizer_url = getattr(args, "web_visualizer_url", None)
+    open_web_visualizer = bool(getattr(args, "open_web_visualizer", False))
+    command_label = getattr(args, "_ahc_command_label", "ct ahc run")
+
+    if open_web_visualizer and not web_visualizer_url:
+        raise SystemExit(f"`{command_label} --open-web-visualizer` requires --web-visualizer-url")
+
+    tools_dir = _resolve_ahc_tools_dir(task_dir, tools_dir_arg)
+    input_dir = _resolve_ahc_input_dir(task_dir, tools_dir, input_dir_arg)
+    input_paths = sorted(path for path in input_dir.iterdir() if path.is_file())
+    if not input_paths:
+        raise SystemExit(f"AHC input directory is empty: {input_dir}")
+
+    visualizer_path = _resolve_ahc_visualizer_binary(tools_dir)
+    run_dir = _resolve_ahc_output_dir(task_dir, output_dir_arg)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    web_visualizer_outputs_dir = _prepare_ahc_web_visualizer_outputs_dir(run_dir)
+    web_visualizer_note = _write_ahc_web_visualizer_note(run_dir, url=web_visualizer_url, outputs_dir=web_visualizer_outputs_dir)
+
+    worker_count = _resolve_ai_batch_parallelism(args.parallel, task_count=len(input_paths))
+    print(f"AHC batch start: {len(input_paths)} case(s), parallel={worker_count}")
+    print(f"Objective: {objective}")
+    print(f"Input directory: {input_dir}")
+    print(f"Visualizer: {visualizer_path}")
+    print(f"Artifacts: {run_dir}")
+    print(f"Web visualizer outputs: {web_visualizer_outputs_dir}")
+    if web_visualizer_url is not None:
+        print(f"Web visualizer URL: {web_visualizer_url}")
+
+    started_at = time.perf_counter()
+    results: list[_AHCTestCaseResult] = []
+    if worker_count == 1:
+        for done_count, input_path in enumerate(input_paths, start=1):
+            result = _run_ahc_case(
+                index=done_count - 1,
+                input_path=input_path,
+                task_dir=task_dir,
+                script_path=script_path,
+                visualizer_path=visualizer_path,
+                run_dir=run_dir,
+                timeout=args.timeout,
+                metric_prefix=metric_prefix,
+                web_visualizer_outputs_dir=web_visualizer_outputs_dir,
+            )
+            results.append(result)
+            if result.succeeded:
+                print(
+                    f"[{done_count}/{len(input_paths)}] {result.case_name}: "
+                    f"score={_format_ahc_score_text(result)} elapsed={result.elapsed_seconds:.3f}s"
+                )
+            else:
+                print(f"[{done_count}/{len(input_paths)}] {result.case_name}: FAILED ({result.detail})")
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(
+                    _run_ahc_case,
+                    index=index,
+                    input_path=input_path,
+                    task_dir=task_dir,
+                    script_path=script_path,
+                    visualizer_path=visualizer_path,
+                    run_dir=run_dir,
+                    timeout=args.timeout,
+                    metric_prefix=metric_prefix,
+                    web_visualizer_outputs_dir=web_visualizer_outputs_dir,
+                )
+                for index, input_path in enumerate(input_paths)
+            ]
+            for done_count, future in enumerate(concurrent.futures.as_completed(futures), start=1):
+                result = future.result()
+                results.append(result)
+                if result.succeeded:
+                    print(
+                        f"[{done_count}/{len(input_paths)}] {result.case_name}: "
+                        f"score={_format_ahc_score_text(result)} elapsed={result.elapsed_seconds:.3f}s"
+                    )
+                else:
+                    print(f"[{done_count}/{len(input_paths)}] {result.case_name}: FAILED ({result.detail})")
+
+    results.sort(key=lambda result: result.index)
+    total_elapsed = time.perf_counter() - started_at
+    succeeded = [result for result in results if result.succeeded and result.score is not None]
+    failed = [result for result in results if not result.succeeded]
+
+    summary: dict[str, object] = {
+        "mode": "ahc",
+        "script": str(script_path),
+        "input_dir": str(input_dir),
+        "tools_dir": str(tools_dir),
+        "visualizer": str(visualizer_path),
+        "parallel": worker_count,
+        "timeout": args.timeout,
+        "run_dir": str(run_dir),
+        "elapsed_seconds": total_elapsed,
+        "objective": objective,
+        "display_columns": columns,
+        "metric_prefix": metric_prefix,
+        "web_visualizer_url": web_visualizer_url,
+        "web_visualizer_outputs_dir": str(web_visualizer_outputs_dir),
+        "web_visualizer_note": str(web_visualizer_note),
+        "cases": [
+            {
+                "case": result.case_name,
+                "input": result.input_path,
+                "output": result.output_path,
+                "score": result.score,
+                "score_text": result.score_text,
+                "elapsed_seconds": result.elapsed_seconds,
+                "status": "ok" if result.succeeded else "failed",
+                "detail": result.detail,
+                "stderr": result.stderr_path,
+                "visualizer_log": result.visualizer_log_path,
+                "html": result.html_path,
+                "web_visualizer_output": result.web_visualizer_output_path,
+                "metrics": result.metrics,
+            }
+            for result in results
+        ],
+    }
+    if succeeded:
+        total_score = sum(result.score for result in succeeded if result.score is not None)
+        average_score = total_score / len(succeeded)
+        best, worst = _select_ahc_best_and_worst(succeeded, objective=objective)
+        summary["aggregate"] = {
+            "objective": objective,
+            "succeeded": len(succeeded),
+            "failed": len(failed),
+            "total_score": total_score,
+            "average_score": average_score,
+            "best": {"case": best.case_name, "score": best.score, "score_text": best.score_text},
+            "worst": {"case": worst.case_name, "score": worst.score, "score_text": worst.score_text},
+        }
+    else:
+        summary["aggregate"] = {
+            "succeeded": 0,
+            "failed": len(failed),
+        }
+
+    summary_path = run_dir / "summary.json"
+    write_json(summary_path, summary)
+    _write_ahc_latest_state(task_dir, run_dir=run_dir, summary_path=summary_path)
+
+    print()
+    print("AHC results:")
+    print(_render_ahc_result_table(results, columns))
+    print()
+    print("AHC summary:")
+    print(f"  objective: {objective}")
+    print(f"  succeeded: {len(succeeded)}")
+    print(f"  failed: {len(failed)}")
+    if succeeded:
+        total_score = sum(result.score for result in succeeded if result.score is not None)
+        average_score = total_score / len(succeeded)
+        best, worst = _select_ahc_best_and_worst(succeeded, objective=objective)
+        print(f"  total score: {_format_ahc_score(total_score)}")
+        print(f"  average score: {_format_ahc_score(average_score)}")
+        print(f"  best: {best.case_name} ({best.score_text})")
+        print(f"  worst: {worst.case_name} ({worst.score_text})")
+    if failed:
+        for result in failed:
+            print(f"  failed case {result.case_name}: {result.detail}")
+    print(f"  elapsed: {total_elapsed:.3f}s")
+    print(f"  web visualizer outputs: {web_visualizer_outputs_dir}")
+    if web_visualizer_url is not None:
+        print(f"  web visualizer: {web_visualizer_url}")
+    print(f"  summary: {summary_path}")
+    if open_web_visualizer:
+        _open_ahc_web_visualizer(web_visualizer_url)
+    return 1 if failed else 0
+
+
+def command_ahc_run(args: argparse.Namespace) -> int:
+    command_label = getattr(args, "_ahc_command_label", "ct ahc run")
     if args.watch and not args.submit:
-        raise SystemExit("`ct test --watch` requires --submit")
-    if args.interactive_judge is not None and args.error is not None:
-        raise SystemExit("`ct test --interactive-judge` cannot be used with --error")
-    if args.interactive_judge is not None and args.judge_command is not None:
-        raise SystemExit("`ct test --interactive-judge` cannot be used with --judge-command")
+        raise SystemExit(f"`{command_label} --watch` requires --submit")
 
     script_path = Path(args.script).resolve()
     if not script_path.is_file():
         raise SystemExit(f"script not found: {script_path}")
+
+    task_dir = _resolve_ahc_task_dir(
+        start=Path.cwd(),
+        script_path=script_path,
+        explicit=getattr(args, "task_dir", None),
+        command_label=command_label,
+    )
+    script_to_test = script_path
+    generated_submit = False
+    if has_cplib_imports(script_path):
+        generated_submit = True
+        output_path = script_path.with_name(args.output)
+        expand_args = argparse.Namespace(script=str(script_path), output=str(output_path), copy=False)
+        command_expand(expand_args)
+        script_to_test = output_path.resolve()
+
+    args._ahc_command_label = command_label
+    result = _run_ahc_batch_test(args, task_dir=task_dir, script_path=script_to_test)
+    if args.copy:
+        copy_to_clipboard(script_to_test)
+    if generated_submit:
+        print(f"Tested expanded artifact: {script_to_test.name}")
+    if result == 0 and args.submit:
+        if command_label == "ct test --ahc":
+            print("AHC batch completed without failures; invoking submit flow")
+        else:
+            print("AHC run completed without failures; invoking submit flow")
+        submit_args = build_submit_args_from_test(args, task_dir=script_to_test.parent, script_name=script_to_test.name)
+        command_submit(submit_args)
+    return result
+
+
+def command_test(args: argparse.Namespace) -> int:
+    ahc_mode = getattr(args, "ahc", False)
+    parallel = getattr(args, "parallel", 1)
+    if args.watch and not args.submit:
+        raise SystemExit("`ct test --watch` requires --submit")
+    if parallel != 1 and not ahc_mode:
+        raise SystemExit("`ct test --parallel` requires --ahc")
+    if args.interactive_judge is not None and args.error is not None:
+        raise SystemExit("`ct test --interactive-judge` cannot be used with --error")
+    if args.interactive_judge is not None and args.judge_command is not None:
+        raise SystemExit("`ct test --interactive-judge` cannot be used with --judge-command")
+    if ahc_mode and args.error is not None:
+        raise SystemExit("`ct test --ahc` cannot be used with --error")
+    if ahc_mode and args.judge_command is not None:
+        raise SystemExit("`ct test --ahc` cannot be used with --judge-command")
+    if ahc_mode and args.interactive_judge is not None:
+        raise SystemExit("`ct test --ahc` cannot be used with --interactive-judge")
+
+    script_path = Path(args.script).resolve()
+    if not script_path.is_file():
+        raise SystemExit(f"script not found: {script_path}")
+
+    if ahc_mode:
+        ahc_args = argparse.Namespace(
+            script=args.script,
+            task_dir=None,
+            parallel=parallel,
+            tools_dir=args.ahc_tools_dir,
+            input_dir=args.ahc_input_dir,
+            run_dir=args.ahc_output_dir,
+            objective="maximize",
+            columns=None,
+            metric_prefix=_AHC_METRIC_PREFIX,
+            web_visualizer_url=None,
+            open_web_visualizer=False,
+            timeout=args.timeout,
+            output=args.output,
+            copy=args.copy,
+            submit=args.submit,
+            submit_url=args.submit_url,
+            submit_language=args.submit_language,
+            submit_python_version=args.submit_python_version,
+            submit_python_interpreter=args.submit_python_interpreter,
+            submit_wait=args.submit_wait,
+            submit_open=args.submit_open,
+            submit_yes=args.submit_yes,
+            submit_guess=args.submit_guess,
+            submit_dry_run=args.submit_dry_run,
+            watch=args.watch,
+            watch_interval=args.watch_interval,
+        )
+        ahc_args._ahc_command_label = "ct test --ahc"
+        return command_ahc_run(ahc_args)
 
     script_to_test = script_path
     generated_submit = False
@@ -1215,6 +2170,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
             submit_yes=args.submit_yes,
             submit_guess=args.submit_guess,
             submit_dry_run=args.submit_dry_run,
+            parallel=args.parallel,
         )
         return result
 
@@ -1587,6 +2543,7 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False)
     new_parser.add_argument("--retry-on-verdict", action="store_true")
     new_parser.add_argument("--watch-interval", type=float)
+    new_parser.add_argument("--parallel", nargs="?", const=0, type=int, default=1)
     new_parser.add_argument("--ai-confirm-execute-all")
     new_parser.add_argument("--ai-confirm-submit-all")
     new_parser.set_defaults(func=command_new)
@@ -1717,6 +2674,7 @@ def build_parser() -> argparse.ArgumentParser:
     ai_solve_parser.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False)
     ai_solve_parser.add_argument("--retry-on-verdict", action="store_true")
     ai_solve_parser.add_argument("--watch-interval", type=float)
+    ai_solve_parser.add_argument("--parallel", nargs="?", const=0, type=int, default=1)
     ai_solve_parser.add_argument("--allow-ai-submit", action="store_true")
     ai_solve_parser.add_argument("--confirm-submit")
     ai_solve_parser.add_argument("-e", "--error")
@@ -1734,8 +2692,45 @@ def build_parser() -> argparse.ArgumentParser:
     ai_solve_parser.add_argument("--submit-dry-run", action="store_true")
     ai_solve_parser.set_defaults(func=command_ai_solve)
 
-    test_parser = subparsers.add_parser("test", help="run sample tests with oj")
+    ahc_parser = subparsers.add_parser("ahc", help="run AHC local batches and visualizer helpers")
+    ahc_subparsers = ahc_parser.add_subparsers(dest="ahc_command", required=True)
+
+    ahc_run_parser = ahc_subparsers.add_parser("run", help="run AHC inputs in parallel and aggregate scores")
+    ahc_run_parser.add_argument("script", nargs="?", default="main.py")
+    ahc_run_parser.add_argument("--task-dir")
+    ahc_run_parser.add_argument("--parallel", nargs="?", const=0, type=int, default=1)
+    ahc_run_parser.add_argument("--tools-dir", default="tools")
+    ahc_run_parser.add_argument("--input-dir")
+    ahc_run_parser.add_argument("--run-dir")
+    ahc_run_parser.add_argument("--objective", choices=["max", "maximize", "min", "minimize"], default="maximize")
+    ahc_run_parser.add_argument("--columns")
+    ahc_run_parser.add_argument("--metric-prefix", default=_AHC_METRIC_PREFIX)
+    ahc_run_parser.add_argument("--web-visualizer-url")
+    ahc_run_parser.add_argument("--open-web-visualizer", action=argparse.BooleanOptionalAction, default=False)
+    ahc_run_parser.add_argument("-t", "--timeout", type=float, default=2.0)
+    ahc_run_parser.add_argument("--output", default="submit.py")
+    ahc_run_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
+    ahc_run_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
+    ahc_run_parser.add_argument("--submit-url")
+    ahc_run_parser.add_argument("--submit-language")
+    ahc_run_parser.add_argument("--submit-python-version", choices=["2", "3", "auto", "all"])
+    ahc_run_parser.add_argument("--submit-python-interpreter", choices=["cpython", "pypy", "all"])
+    ahc_run_parser.add_argument("--submit-wait", type=float)
+    ahc_run_parser.add_argument("--submit-open", action=argparse.BooleanOptionalAction, default=None)
+    ahc_run_parser.add_argument("--submit-yes", action=argparse.BooleanOptionalAction, default=None)
+    ahc_run_parser.add_argument("--submit-guess", action=argparse.BooleanOptionalAction, default=None)
+    ahc_run_parser.add_argument("--submit-dry-run", action="store_true")
+    ahc_run_parser.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False)
+    ahc_run_parser.add_argument("--watch-interval", type=float, default=2.0)
+    ahc_run_parser.set_defaults(func=command_ahc_run)
+
+    test_parser = subparsers.add_parser("test", help="run sample tests or AHC batches")
     test_parser.add_argument("script", nargs="?", default="main.py")
+    test_parser.add_argument("--ahc", action="store_true")
+    test_parser.add_argument("--parallel", nargs="?", const=0, type=int, default=1)
+    test_parser.add_argument("--ahc-tools-dir", default="tools")
+    test_parser.add_argument("--ahc-input-dir")
+    test_parser.add_argument("--ahc-output-dir")
     test_parser.add_argument("-e", "--error")
     test_parser.add_argument("-t", "--timeout", type=float, default=2.0)
     test_parser.add_argument("--judge-command")

@@ -60,6 +60,38 @@ def test_submit_saves_latest_submission_state_from_output(tmp_path: Path, monkey
     assert state["submit_file"] == str(main_path)
 
 
+def test_submit_can_watch_until_final_status(tmp_path: Path, monkeypatch, capsys) -> None:
+    _workspace, _contest_dir, task_dir = build_workspace(tmp_path)
+    main_path = task_dir / "main.py"
+    main_path.write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(
+        cli,
+        "run_checked_live",
+        lambda cmd, cwd=None: "[INFO] success: result: https://atcoder.jp/contests/abc999/submissions/12345678\n",
+    )
+    monkeypatch.setattr(
+        cli,
+        "fetch_submission_status",
+        lambda url: {
+            "submission_url": url,
+            "submission_id": "12345678",
+            "status": "AC",
+            "finished": True,
+            "score": "100",
+            "exec_time": "51 ms",
+            "memory": "79972 KiB",
+            "checked_at": "2026-03-21T12:00:02+09:00",
+        },
+    )
+
+    assert cli.main(["submit", "--watch"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Saved latest submission state:" in out
+    assert "Status: AC" in out
+
+
 def test_status_uses_latest_saved_submission_state(tmp_path: Path, monkeypatch, capsys) -> None:
     _workspace, _contest_dir, task_dir = build_workspace(tmp_path)
     monkeypatch.chdir(task_dir)

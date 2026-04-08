@@ -85,6 +85,29 @@ uv run ct submit
   - `contest-tools.toml` に書いた layout command を実行できます。
   - task dir で使う場合は task label を省略できます。
 
+### `ct ahc run`
+
+- `uv run ct ahc run`
+  - AHC 向けに `tools/in` 配下の入力をまとめて実行します。
+  - task dir の下に公式配布の `tools/` を展開してある前提です。
+  - ローカルの `vis` バイナリを再利用またはビルドし、結果を `.ct-ahc/` に集計します。
+- `uv run ct ahc run --parallel`
+- `uv run ct ahc run --parallel 8`
+  - AHC 入力を並列実行します。`--parallel` 単体なら worker 数を自動選択します。
+- `uv run ct ahc run --objective minimize`
+  - best/worst 判定を maximize ではなく minimize に切り替えます。
+- `uv run ct ahc run --columns case,score,elapsed,temp,iter`
+  - 標準エラーから拾った追加メトリクスを表示します。
+  - `main.py` から `ct-ahc: temp=1.25 iter=7` のように出力してください。
+- `uv run ct ahc run --web-visualizer-url https://img.atcoder.jp/...`
+  - web visualizer 向けに平坦な出力ディレクトリを `.ct-ahc/.../web-vis/outputs` に作ります。
+  - documented な `Select File` の流れに合わせた構成です。
+- `uv run ct ahc run --web-visualizer-url https://img.atcoder.jp/... --open-web-visualizer`
+  - さらに既定ブラウザで visualizer URL を開きます。
+- AHC batch artifact
+  - 各 run の case 別出力、visualizer log、`summary.json` は `.ct-ahc/runs/...` に保存します。
+  - `.ct-ahc/latest.json` から最新 batch の summary を辿れます。
+
 ### `ct test`
 
 - `uv run ct test`
@@ -103,6 +126,9 @@ uv run ct submit
   - `oj test-reactive` を使って interactive judge と接続します。
   - これは standard I/O で会話する judge 用で、special judge とは別です。
   - `--judge-command` や `--error` とは併用できません。
+- `uv run ct test --ahc`
+  - 旧来の AHC batch 実行の互換 alias です。
+  - 新しい AHC 作業では `ct ahc run` を優先してください。
 - `cplib` 展開が必要な場合
   - `submit.py` などの展開後 artifact を作ってテストします。
   - 自動 submit でもそのテスト済み artifact を使います。
@@ -198,6 +224,8 @@ contest ルートからまとめて走らせる場合:
 ```bash
 cd ~/GitHub/competitive-programming/contests/awc001
 uv run ct ai solve --all --allow-ai --test
+uv run ct ai solve --all --allow-ai --test --parallel
+uv run ct ai solve --all --allow-ai --test --parallel 4
 uv run ct ai solve --all --allow-ai --test --submit --allow-ai-submit --watch --retry-on-verdict
 ```
 
@@ -218,12 +246,15 @@ uv run ct ai solve --all --allow-ai --test --submit --allow-ai-submit --watch --
 - `--watch --retry-on-verdict` を使うと、提出後に最終 verdict まで待ち、`WA`, `TLE`, `RE` なら hidden judge の結果を返して再生成します。
 - 生成コードには簡易な静的 safety check をかけます。これは補助的な防御であり、完全な sandbox ではありません。
 - `ct ai solve --all` を contest ルートで使うと、既存 task 全体に対して同じ batch AI 実行を行えます。
+- `--parallel` を付けると batch AI 実行を task 単位で並列化できます。`--parallel` 単体は自動 worker 数、`--parallel N` は最大 `N` 並列です。
+- Ollama では効果が薄いことが多いですが、OpenAI API のような外部 provider では有効です。
 
 batch 実行:
 
 ```bash
 cd ~/GitHub/competitive-programming/contests
 uv run ct new awc001 --allow-ai --ai-submission allowed --ai-solve-all --test --submit
+uv run ct new awc001 --allow-ai --ai-solve-all --parallel
 ```
 
 - `ct new --allow-ai --ai-solve-all`
@@ -239,6 +270,7 @@ uv run ct new awc001 --allow-ai --ai-submission allowed --ai-solve-all --test --
 - `ct ai solve --all --allow-ai --test --submit`
   - submit まで行います。
 - task ごとに独立して処理し、失敗した task は記録して次へ進みます。
+- `--parallel` は `ct new --ai-solve-all` と `ct ai solve --all` の両方で使えます。
 
 ## ローカル test suite
 
