@@ -119,6 +119,43 @@ def test_fetch_uses_current_task_context_by_default(tmp_path: Path, monkeypatch:
     ]
 
 
+def test_download_task_samples_allows_tasks_without_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    task_dir = tmp_path / "A"
+    test_dir = task_dir / "test"
+    test_dir.mkdir(parents=True)
+    stale_sample = test_dir / "sample-1.in"
+    stale_sample.write_text("old\n", encoding="utf-8")
+
+    def fake_run_oj_command(args: list[str], *, cwd: Path | None = None) -> None:
+        raise subprocess.CalledProcessError(1, ["oj", *args], output="ERROR: Sample not found\n")
+
+    monkeypatch.setattr(cli, "run_oj_command", fake_run_oj_command)
+
+    cli.download_task_samples("https://atcoder.jp/contests/abc466/tasks/abc466_c", task_dir)
+
+    out = capsys.readouterr().out
+    assert "No sample cases found for https://atcoder.jp/contests/abc466/tasks/abc466_c" in out
+    assert not stale_sample.exists()
+    assert test_dir.is_dir()
+
+
+def test_download_task_samples_still_fails_on_other_oj_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_dir = tmp_path / "A"
+    (task_dir / "test").mkdir(parents=True)
+
+    def fake_run_oj_command(args: list[str], *, cwd: Path | None = None) -> None:
+        raise subprocess.CalledProcessError(1, ["oj", *args], output='ERROR: The URL "https://example.com" is not supported\n')
+
+    monkeypatch.setattr(cli, "run_oj_command", fake_run_oj_command)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        cli.download_task_samples("https://example.com", task_dir)
+
+
 def test_new_can_write_ai_policy_into_contest_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -127,7 +127,16 @@ def run_passthrough(cmd: list[str], *, cwd: Path | None = None) -> int:
 
 
 def run_oj_command(args: list[str], *, cwd: Path | None = None) -> None:
-    run_checked([sys.executable, "-m", "onlinejudge_command.main", *args], cwd=cwd)
+    run_checked_live([sys.executable, "-m", "onlinejudge_command.main", *args], cwd=cwd)
+
+
+def _is_no_sample_download_error(exc: subprocess.CalledProcessError) -> bool:
+    output = exc.output
+    if isinstance(output, bytes):
+        output = output.decode(errors="replace")
+    if not isinstance(output, str):
+        return False
+    return re.search(r"\b(?:sample not found|no sample cases? found|sample cases? not found)\b", output, re.IGNORECASE) is not None
 
 
 def get_default_oj_cookie_path() -> Path:
@@ -340,7 +349,12 @@ def clear_sample_files(task_dir: Path) -> None:
 
 def download_task_samples(url: str, task_dir: Path) -> None:
     clear_sample_files(task_dir)
-    run_oj_command(["download", url, "-d", "test"], cwd=task_dir)
+    try:
+        run_oj_command(["download", url, "-d", "test"], cwd=task_dir)
+    except subprocess.CalledProcessError as exc:
+        if not _is_no_sample_download_error(exc):
+            raise
+        print(f"No sample cases found for {url}; leaving {task_dir / 'test'} empty")
 
 
 def _build_ai_batch_task_dirs(contest_dir: Path) -> list[Path]:
