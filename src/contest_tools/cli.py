@@ -22,6 +22,7 @@ from contest_tools.ai import (
     AITestDirective,
     EXECUTION_CONFIRMATION,
     SUBMISSION_CONFIRMATION,
+    SYSTEM_PROMPT,
     add_generated_code_metadata,
     build_auxiliary_judge_prompt,
     build_execution_confirmation_message,
@@ -2121,6 +2122,13 @@ def command_submit(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_ai_prompt(args: argparse.Namespace) -> int:
+    task_dir = require_task_dir(Path.cwd(), args.task_dir)
+    print("# System prompt\n\n" + SYSTEM_PROMPT.rstrip())
+    print("\n# User prompt\n\n" + build_problem_prompt(task_dir), end="")
+    return 0
+
+
 def command_ai_solve(args: argparse.Namespace) -> int:
     if getattr(args, "all", False):
         require_ai_execution_flag(args.allow_ai)
@@ -2242,7 +2250,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
                 base_url = config.ollama.base_url
                 think = config.ollama.think
             else:
-                base_url = config.openai.base_url
+                base_url = getattr(config, provider).base_url
                 think = "n/a"
             print(
                 "Sending AI request:"
@@ -2674,11 +2682,15 @@ def build_parser() -> argparse.ArgumentParser:
     ai_parser = subparsers.add_parser("ai", help="generate an AI-written solution with guarded execution")
     ai_subparsers = ai_parser.add_subparsers(dest="ai_command", required=True)
 
+    ai_prompt_parser = ai_subparsers.add_parser("prompt", help="preview resolved prompts without calling AI")
+    ai_prompt_parser.add_argument("--task-dir")
+    ai_prompt_parser.set_defaults(func=command_ai_prompt)
+
     ai_solve_parser = ai_subparsers.add_parser("solve", help="generate a Python solution from the fetched problem statement")
     ai_solve_parser.add_argument("--all", action="store_true")
     ai_solve_parser.add_argument("--contest-dir")
     ai_solve_parser.add_argument("--task-dir")
-    ai_solve_parser.add_argument("--provider", choices=["openai", "ollama"])
+    ai_solve_parser.add_argument("--provider", choices=["openai", "ollama", "omlx"])
     ai_solve_parser.add_argument("--model")
     ai_solve_parser.add_argument("--output")
     ai_solve_parser.add_argument("--allow-ai", action="store_true")

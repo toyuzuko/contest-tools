@@ -8,12 +8,12 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from contest_tools.templates import CONFIG_FILE_NAME
-from contest_tools.workspace import load_metadata
+from contest_tools.workspace import find_workspace_root, load_metadata
 
 EXECUTION_CONFIRMATION = "ALLOW-AI-CODEGEN"
 SUBMISSION_CONFIRMATION = "SUBMIT-AI-TO-ATCODER"
@@ -21,6 +21,7 @@ SUBMISSION_CONFIRMATION = "SUBMIT-AI-TO-ATCODER"
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_OMLX_BASE_URL = "http://localhost:8000/v1"
 
 SYSTEM_PROMPT = """\
 You are writing a complete Python 3 solution for a competitive programming problem.
@@ -95,6 +96,7 @@ _AI_TEST_DIRECTIVE_SEPARATOR = "#--------------------------------------------"
 class ProviderDefaults:
     base_url: str | None = None
     model: str | None = None
+    api_key: str | None = field(default=None, repr=False)
     api_key_env: str | None = None
     think: bool | str | None = None
 
@@ -109,6 +111,7 @@ class AIConfig:
     watch_interval: float = 2.0
     submission_retry_verdicts: tuple[str, ...] = ("WA", "TLE", "RE")
     request_timeout: float = 300.0
+    omlx: ProviderDefaults = ProviderDefaults(base_url=DEFAULT_OMLX_BASE_URL, api_key_env="OMLX_API_KEY")
     openai: ProviderDefaults = ProviderDefaults(base_url=DEFAULT_OPENAI_BASE_URL, api_key_env="OPENAI_API_KEY")
     ollama: ProviderDefaults = ProviderDefaults(base_url=DEFAULT_OLLAMA_BASE_URL, api_key_env="OLLAMA_API_KEY", think=False)
 
@@ -151,6 +154,10 @@ def _resolve_provider_defaults(
     if resolved_model is not None and not isinstance(resolved_model, str):
         raise SystemExit("ai provider model must be a string in contest-tools.toml")
 
+    resolved_api_key = raw.get("api_key")
+    if resolved_api_key is not None and not isinstance(resolved_api_key, str):
+        raise SystemExit("ai provider api_key must be a string in contest-tools.toml")
+
     resolved_api_key_env = raw.get("api_key_env", api_key_env)
     if resolved_api_key_env is not None and not isinstance(resolved_api_key_env, str):
         raise SystemExit("ai provider api_key_env must be a string in contest-tools.toml")
@@ -162,6 +169,7 @@ def _resolve_provider_defaults(
     return ProviderDefaults(
         base_url=resolved_base_url,
         model=resolved_model,
+        api_key=resolved_api_key,
         api_key_env=resolved_api_key_env,
         think=resolved_think,
     )
@@ -232,6 +240,7 @@ def load_ai_config(workspace_root: Path | None) -> AIConfig:
         watch_interval=float(watch_interval),
         submission_retry_verdicts=submission_retry_verdicts,
         request_timeout=float(request_timeout),
+        omlx=_resolve_provider_defaults(ai.get("omlx"), base_url=DEFAULT_OMLX_BASE_URL, api_key_env="OMLX_API_KEY"),
         openai=_resolve_provider_defaults(ai.get("openai"), base_url=DEFAULT_OPENAI_BASE_URL, api_key_env="OPENAI_API_KEY"),
         ollama=_resolve_provider_defaults(
             ai.get("ollama"),
@@ -313,7 +322,7 @@ def build_submission_confirmation_message(*, contest_id: str, task_name: str, po
 
 def resolve_provider_and_model(config: AIConfig, *, provider: str | None, model: str | None) -> tuple[str, str]:
     resolved_provider = (provider or config.default_provider or "openai").strip().lower()
-    if resolved_provider not in {"openai", "ollama"}:
+    if resolved_provider not in {"openai", "ollama", "omlx"}:
         raise SystemExit(f"unsupported AI provider: {resolved_provider}")
 
     if model is not None:
@@ -322,14 +331,14 @@ def resolve_provider_and_model(config: AIConfig, *, provider: str | None, model:
     if config.default_model is not None:
         return resolved_provider, config.default_model
 
-    provider_defaults = config.openai if resolved_provider == "openai" else config.ollama
+    provider_defaults = getattr(config, resolved_provider)
     if provider_defaults.model is not None:
         return resolved_provider, provider_defaults.model
 
     if resolved_provider == "openai":
         return resolved_provider, DEFAULT_OPENAI_MODEL
 
-    raise SystemExit("model is required for ollama; pass --model or set ai.default_model / ai.ollama.model")
+    raise SystemExit(f"model is required for {resolved_provider}; pass --model or set ai.default_model / ai.{resolved_provider}.model")
 
 
 def read_problem_statement(task_dir: Path) -> str:
@@ -358,34 +367,66 @@ def collect_samples(task_dir: Path) -> list[tuple[str, str]]:
     return samples
 
 
+DEFAULT_PROBLEM_INSTRUCTIONS = """\
+Solve the following competitive programming problem in Python 3.
+The solution must be complete and efficient enough for contest submission.
+If ordinary exact-match local testing is enough, do not include any ct-ai-test block.
+Add a ct-ai-test block only when local testing needs floating-point tolerance or a custom judge.
+Use one of the following exact formats only when needed:
+# ct-ai-test:
+# mode: normal
+or omit the ct-ai-test block entirely for the normal case.
+or
+# ct-ai-test:
+# mode: float
+# error: 1e-6
+or
+# ct-ai-test:
+# mode: special_judge
+or
+# ct-ai-test:
+# mode: interactive
+Do not include the special judge or interactive judge implementation in the main solution code."""
+
+
+def _read_prompt_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as exc:
+        raise SystemExit(f"failed to read AI prompt file {path}: {exc}") from exc
+
+
+def resolve_problem_instructions(task_dir: Path) -> str:
+    task_dir = task_dir.resolve()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config").expanduser()
+    directories = [config_home / "contest-tools" / "prompts"]
+    workspace = find_workspace_root(task_dir)
+    if workspace is not None:
+        directories.append(workspace / ".ct-ai")
+    directories.extend([task_dir.parent / ".ct-ai", task_dir / ".ct-ai"])
+    instructions = DEFAULT_PROBLEM_INSTRUCTIONS
+    additions: list[str] = []
+    for directory in dict.fromkeys(directories):
+        replacement = directory / "prompt.md"
+        addition = directory / "append.md"
+        if replacement.exists():
+            instructions = _read_prompt_file(replacement)
+        if addition.exists():
+            additions.append(_read_prompt_file(addition))
+    replacement_env = os.environ.get("CT_AI_PROMPT_FILE")
+    addition_env = os.environ.get("CT_AI_PROMPT_APPEND_FILE")
+    if replacement_env:
+        instructions = _read_prompt_file(Path(replacement_env).expanduser())
+    if addition_env:
+        additions.append(_read_prompt_file(Path(addition_env).expanduser()))
+    return "\n\n".join(part for part in [instructions, *additions] if part)
+
+
 def build_problem_prompt(task_dir: Path) -> str:
     statement = read_problem_statement(task_dir).strip()
     samples = collect_samples(task_dir)
 
-    lines = [
-        "Solve the following competitive programming problem in Python 3.",
-        "The solution must be complete and efficient enough for contest submission.",
-        "If ordinary exact-match local testing is enough, do not include any ct-ai-test block.",
-        "Add a ct-ai-test block only when local testing needs floating-point tolerance or a custom judge.",
-        "Use one of the following exact formats only when needed:",
-        "# ct-ai-test:",
-        "# mode: normal",
-        "or omit the ct-ai-test block entirely for the normal case.",
-        "or",
-        "# ct-ai-test:",
-        "# mode: float",
-        "# error: 1e-6",
-        "or",
-        "# ct-ai-test:",
-        "# mode: special_judge",
-        "or",
-        "# ct-ai-test:",
-        "# mode: interactive",
-        "Do not include the special judge or interactive judge implementation in the main solution code.",
-        "",
-        "Problem statement:",
-        statement,
-    ]
+    lines = [resolve_problem_instructions(task_dir), "", "Problem statement:", statement]
     if samples:
         lines.extend(["", "Samples:"])
         for index, (sample_input, sample_output) in enumerate(samples, start=1):
@@ -708,6 +749,8 @@ def generate_solution(
 ) -> AIResponse:
     if provider == "openai":
         return generate_solution_openai(model=model, prompt=prompt, config=config)
+    if provider == "omlx":
+        return generate_solution_omlx(model=model, prompt=prompt, config=config)
     if provider == "ollama":
         return generate_solution_ollama(model=model, prompt=prompt, config=config)
     raise SystemExit(f"unsupported AI provider: {provider}")
@@ -758,3 +801,34 @@ def generate_solution_ollama(*, model: str, prompt: str, config: AIConfig) -> AI
     if not isinstance(response.text, str) or not response.text.strip():
         raise SystemExit("Ollama response did not include generated code")
     return response
+
+
+def generate_solution_omlx(*, model: str, prompt: str, config: AIConfig) -> AIResponse:
+    base_url = (config.omlx.base_url or DEFAULT_OMLX_BASE_URL).rstrip("/")
+    headers: dict[str, str] = {}
+    api_key = config.omlx.api_key
+    if not api_key and config.omlx.api_key_env:
+        api_key = os.environ.get(config.omlx.api_key_env)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    data = _http_post_json(
+        f"{base_url}/chat/completions",
+        headers=headers,
+        payload={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            "stream": False,
+        },
+        timeout=config.request_timeout,
+    )
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict):
+            text = message.get("content")
+            if isinstance(text, str) and text.strip():
+                return AIResponse(text=text)
+    raise SystemExit("oMLX response did not include generated code")

@@ -309,6 +309,11 @@ request_timeout = 300
 [ai.openai]
 api_key_env = "OPENAI_API_KEY"
 
+[ai.omlx]
+base_url = "http://localhost:8000/v1"
+model = "Qwen3.8-Flash-Next-oQ4e-mtp"
+api_key = ""
+
 [ai.ollama]
 base_url = "http://localhost:11434"
 model = "qwen3-coder:30b"
@@ -349,4 +354,10 @@ command = [
 `open.default_layout` と `switch.default_layout` を設定すると、それぞれのコマンドで `--layout` を省略できます。
 open / switch layout の `command` は文字列配列です。使える placeholder は `{contest_dir}`, `{task_dir}`, `{target}`, `{main_py}`, `{problem_ja_md}`, `{problem_en_md}`, `{submit_py}`, `{generator_py}`, `{judge_py}`, `{naive_py}`, `{tester_py}`, `{nvim_server}`, `{env:VAR_NAME}` です。
 `ct switch [contest/]label --layout NAME` は既存のエディタセッションを再利用したいとき向けです。Neovim の terminal から使う場合は `{env:NVIM}` を推奨します。`{nvim_server}` も互換目的で引き続き使えます。
+oMLX を使う場合は `ai.default_provider = "omlx"` を指定します。`[ai.omlx] api_key` にキーを直接入力できます。空の場合は、設定済みの `OMLX_API_KEY` 環境変数を使用します。
+
 Ollama の reasoning 対応モデルで考え込みが長い場合は、`[ai.ollama] think = false` を明示し、必要なら `ai.request_timeout` を伸ばしてください。
+
+## AI prompts
+
+[Default prompts and customization / デフォルトとカスタマイズ](docs/ai-prompts.md)

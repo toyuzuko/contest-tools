@@ -255,3 +255,122 @@ def test_http_post_ollama_stream_enforces_total_deadline(monkeypatch) -> None:
 
     assert response.timed_out is True
     assert response.text == "partial"
+
+
+def test_omlx_config_and_request(tmp_path, monkeypatch):
+    (tmp_path / "contest-tools.toml").write_text(
+        '[ai]\ndefault_provider = "oMLX"\nrequest_timeout = 42\n'
+        '[ai.omlx]\nbase_url = "http://localhost:8000/v1/"\n'
+        'model = "Qwen3.8-Flash-Next-oQ4e-mtp"\n'
+        'api_key_env = "TEST_OMLX_API_KEY"\n'
+    )
+    config = ai.load_ai_config(tmp_path)
+    provider, model = ai.resolve_provider_and_model(config, provider=None, model=None)
+    assert (provider, model) == ("omlx", "Qwen3.8-Flash-Next-oQ4e-mtp")
+    monkeypatch.delenv("TEST_OMLX_API_KEY", raising=False)
+    requests = []
+
+    def post(url, *, headers, payload, timeout):
+        requests.append(headers)
+        assert url == "http://localhost:8000/v1/chat/completions"
+        assert timeout == 42
+        assert payload["model"] == model
+        assert payload["messages"][-1] == {"role": "user", "content": "solve"}
+        assert payload["stream"] is False
+        return {"choices": [{"message": {"content": "print(42)", "reasoning_content": "private reasoning"}}]}
+
+    monkeypatch.setattr(ai, "_http_post_json", post)
+    assert ai.generate_solution(provider=provider, model=model, prompt="solve", config=config).text == "print(42)"
+    assert requests[-1] == {}
+    monkeypatch.setenv("TEST_OMLX_API_KEY", "test-key")
+    ai.generate_solution(provider=provider, model=model, prompt="solve", config=config)
+    assert requests[-1] == {"Authorization": "Bearer test-key"}
+
+
+def test_omlx_rejects_empty_output(monkeypatch):
+    import pytest
+
+    for data in ({}, {"choices": []}, {"choices": [{"message": {"content": None}}]}):
+        monkeypatch.setattr(ai, "_http_post_json", lambda *args, **kwargs: data)
+        with pytest.raises(SystemExit, match="oMLX response did not include generated code"):
+            ai.generate_solution_omlx(model="test", prompt="solve", config=ai.AIConfig())
+
+
+def test_omlx_inline_api_key(tmp_path, monkeypatch):
+    (tmp_path / "contest-tools.toml").write_text('[ai.omlx]\napi_key = "inline-test-key"\n')
+    config = ai.load_ai_config(tmp_path)
+    assert "inline-test-key" not in repr(config)
+    monkeypatch.setenv("OMLX_API_KEY", "environment-test-key")
+
+    def post(url, *, headers, payload, timeout):
+        assert headers == {"Authorization": "Bearer inline-test-key"}
+        return {"choices": [{"message": {"content": "print(42)"}}]}
+
+    monkeypatch.setattr(ai, "_http_post_json", post)
+    ai.generate_solution_omlx(model="test", prompt="solve", config=config)
+
+
+def test_scoped_prompts_and_temporary_overrides(tmp_path, monkeypatch):
+    config_home = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    monkeypatch.delenv("CT_AI_PROMPT_FILE", raising=False)
+    monkeypatch.delenv("CT_AI_PROMPT_APPEND_FILE", raising=False)
+    workspace = tmp_path / "workspace"
+    task = workspace / "contests" / "abc999" / "A"
+    task.mkdir(parents=True)
+    (task / "problem.en.md").write_text("EN statement")
+    (task / "problem.ja.md").write_text("JA statement")
+    (task / "test").mkdir()
+    (task / "test/sample-1.in").write_text("1\n")
+    (task / "test/sample-1.out").write_text("2\n")
+    default = ai.build_problem_prompt(task)
+    assert default.startswith(ai.DEFAULT_PROBLEM_INSTRUCTIONS + "\n\nProblem statement:")
+    assert "EN statement" in default and "JA statement" not in default
+    assert "Sample 1 input:\n1\nSample 1 output:\n2" in default
+    directories = [config_home / "contest-tools/prompts", workspace / ".ct-ai", task.parent / ".ct-ai", task / ".ct-ai"]
+    for i, directory in enumerate(directories):
+        directory.mkdir(parents=True)
+        (directory / "prompt.md").write_text(f"replacement-{i}")
+        (directory / "append.md").write_text(f"addition-{i}")
+        assert ai.build_problem_prompt(task).startswith(f"replacement-{i}\n")
+    prompt = ai.build_problem_prompt(task)
+    assert [prompt.index(f"addition-{i}") for i in range(4)] == sorted(prompt.index(f"addition-{i}") for i in range(4))
+    replacement = tmp_path / "override.md"
+    replacement.write_text("temporary")
+    addition = tmp_path / "extra.md"
+    addition.write_text("last addition")
+    monkeypatch.setenv("CT_AI_PROMPT_FILE", str(replacement))
+    monkeypatch.setenv("CT_AI_PROMPT_APPEND_FILE", str(addition))
+    prompt = ai.build_problem_prompt(task)
+    assert prompt.startswith("temporary\n")
+    assert prompt.index("addition-3") < prompt.index("last addition") < prompt.index("EN statement")
+    retry = ai.build_retry_prompt(prompt, previous_code="print(0)", feedback="WA", attempt=1, failure_label="tests")
+    assert retry.startswith(prompt.rstrip())
+    assert "last addition" in retry and "Feedback:\nWA" in retry
+    monkeypatch.delenv("CT_AI_PROMPT_FILE")
+    assert ai.build_problem_prompt(task).startswith("replacement-3\n")
+
+
+def test_missing_explicit_prompt_file_fails(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CT_AI_PROMPT_FILE", str(tmp_path / "missing.md"))
+    with pytest.raises(SystemExit, match="failed to read AI prompt file"):
+        ai.resolve_problem_instructions(tmp_path / "contest" / "A")
+
+
+def test_prompt_preview_without_api_key(tmp_path, monkeypatch, capsys):
+    import argparse
+    from contest_tools.cli import command_ai_prompt
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CT_AI_PROMPT_FILE", raising=False)
+    monkeypatch.delenv("CT_AI_PROMPT_APPEND_FILE", raising=False)
+    task = tmp_path / "contests" / "abc999" / "A"
+    task.mkdir(parents=True)
+    (task / "problem.en.md").write_text("Example problem")
+    (task / ".ct-ai").mkdir()
+    (task / ".ct-ai/append.md").write_text("Use a heap.")
+    assert command_ai_prompt(argparse.Namespace(task_dir=str(task))) == 0
+    output = capsys.readouterr().out
+    assert ai.SYSTEM_PROMPT.rstrip() in output
+    assert "Use a heap." in output and "Example problem" in output

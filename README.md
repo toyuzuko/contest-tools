@@ -307,6 +307,11 @@ request_timeout = 300
 [ai.openai]
 api_key_env = "OPENAI_API_KEY"
 
+[ai.omlx]
+base_url = "http://localhost:8000/v1"
+model = "Qwen3.8-Flash-Next-oQ4e-mtp"
+api_key = ""
+
 [ai.ollama]
 base_url = "http://localhost:11434"
 model = "qwen3-coder:30b"
@@ -347,4 +352,10 @@ Submit defaults from `[submit]` are used by both `ct submit` and `ct test --subm
 `open.default_layout` and `switch.default_layout` let you omit `--layout` for those commands.
 Open and switch layout commands are string arrays. Available placeholders include `{contest_dir}`, `{task_dir}`, `{target}`, `{main_py}`, `{problem_ja_md}`, `{problem_en_md}`, `{submit_py}`, `{generator_py}`, `{judge_py}`, `{naive_py}`, `{tester_py}`, `{nvim_server}`, and `{env:VAR_NAME}`.
 `ct switch [contest/]label --layout NAME` is intended for reusing an existing editor session. For Neovim terminals, prefer `{env:NVIM}`. `{nvim_server}` is kept as a compatibility alias for the current `$NVIM` value.
+For oMLX, set `ai.default_provider = "omlx"`. `[ai.omlx] api_key` accepts a key directly; when empty, `OMLX_API_KEY` is used if set.
+
 For reasoning-capable Ollama models that spend too long thinking, set `[ai.ollama] think = false` explicitly and increase `ai.request_timeout` if needed.
+
+## AI prompts
+
+[Default prompts and customization / デフォルトとカスタマイズ](docs/ai-prompts.md)
