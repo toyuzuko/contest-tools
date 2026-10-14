@@ -6,7 +6,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -14,6 +18,7 @@ from contest_tools import cli
 from contest_tools import ai
 from contest_tools import main_versions
 from contest_tools import submissions
+from contest_tools import atcoder
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -154,6 +159,95 @@ def test_download_task_samples_still_fails_on_other_oj_errors(
 
     with pytest.raises(subprocess.CalledProcessError):
         cli.download_task_samples("https://example.com", task_dir)
+
+
+@pytest.mark.parametrize("as_bytes", [False, True])
+def test_download_samples_retries_rate_limit(tmp_path, monkeypatch, network_clock, as_bytes):
+    calls = []
+    task_dir = tmp_path / "A"
+    (task_dir / "test").mkdir(parents=True)
+    custom_case = task_dir / "test" / "custom.in"
+    custom_case.write_text("keep\n")
+
+    def download(args, *, cwd):
+        calls.append((args, cwd))
+        if len(calls) <= 2:
+            output = "[ERROR] 429 Client Error: Too Many Requests for url: https://atcoder.jp/tasks"
+            raise subprocess.CalledProcessError(1, args, output=output.encode() if as_bytes else output)
+        (cwd / "test" / "sample-1.in").write_text("1\n")
+
+    monkeypatch.setattr(cli, "run_oj_command", download)
+    cli.download_task_samples("https://atcoder.jp/tasks", task_dir)
+    assert len(calls) == 3
+    assert all(call == (["download", "https://atcoder.jp/tasks", "-d", "test"], task_dir) for call in calls)
+    assert network_clock.sleeps == [5, 10]
+    assert custom_case.read_text() == "keep\n"
+    assert (task_dir / "test" / "sample-1.in").read_text() == "1\n"
+
+
+@pytest.mark.parametrize("code", [403, 429])
+def test_download_samples_retry_limit(tmp_path, monkeypatch, network_clock, code):
+    calls = []
+
+    def download(args, *, cwd):
+        calls.append(args)
+        # A 429 in the URL alone must not trigger retries.
+        raise subprocess.CalledProcessError(
+            1, args, stderr=f"{code} Client Error for url: https://atcoder.jp/contests/abc429/tasks/abc429_a"
+        )
+
+    monkeypatch.setattr(cli, "run_oj_command", download)
+    with pytest.raises(subprocess.CalledProcessError):
+        cli.download_task_samples("https://atcoder.jp/contests/abc429/tasks/abc429_a", tmp_path)
+    assert len(calls) == (5 if code == 429 else 1)
+    assert network_clock.sleeps == ([5, 10, 20, 40] if code == 429 else [])
+
+
+def test_new_many_tasks_recovers_from_statement_and_sample_rate_limits(tmp_path, monkeypatch, network_clock):
+    workspace, contest_dir = build_workspace(tmp_path, "manytasks")
+    monkeypatch.chdir(workspace)
+    labels = [f"T{i:02}" for i in range(40)]
+    links = "".join(
+        f'<a href="/contests/manytasks/tasks/task_{label}">{text}</a>'
+        for label in labels
+        for text in (label, f"Problem {label}")
+    )
+    tasks_page = f"<title>Tasks - Many tasks</title>{links}"
+    task_page = '<div id="task-statement"><span class="lang-ja">日本語</span><span class="lang-en">English</span></div>'
+    attempts = Counter()
+    request_times = []
+
+    class Opener:
+        def open(self, request, timeout):
+            url = request.full_url
+            request_times.append(network_clock.now)
+            attempts[("page", url)] += 1
+            if url.endswith("task_T20") and attempts[("page", url)] == 1:
+                raise HTTPError(url, 429, "Too Many Requests", Message(), None)
+            body = tasks_page if url.endswith("tasks?lang=en") else task_page
+            return BytesIO(body.encode())
+
+    def download(args, *, cwd):
+        url = args[1]
+        request_times.append(network_clock.now)
+        attempts[("sample", url)] += 1
+        if url.endswith("task_T30") and attempts[("sample", url)] == 1:
+            raise subprocess.CalledProcessError(1, args, output="429 Client Error: Too Many Requests")
+        (cwd / "test").mkdir(exist_ok=True)
+        (cwd / "test" / "sample-1.in").write_text("1\n")
+
+    monkeypatch.setattr(atcoder, "_build_url_opener", lambda path: Opener())
+    monkeypatch.setattr(cli, "run_oj_command", download)
+    assert cli.main(["new", "manytasks"]) == 0
+    assert len(request_times) == 83  # metadata, 40 statements, 40 samples, two retries
+    assert all(b - a >= 1 for a, b in zip(request_times, request_times[1:]))
+    assert network_clock.sleeps.count(5) == 2
+    metadata = json.loads((contest_dir / "contest.cp.json").read_text())
+    assert len(metadata["tasks"]) == 40
+    for label in labels:
+        assert (contest_dir / label / "problem.ja.md").read_text() == "日本語\n"
+        assert (contest_dir / label / "problem.en.md").read_text() == "English\n"
+        assert (contest_dir / label / "test" / "sample-1.in").read_text() == "1\n"
 
 
 def test_new_can_write_ai_policy_into_contest_metadata(

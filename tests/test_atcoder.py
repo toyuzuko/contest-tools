@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from email.message import Message
+from urllib.error import HTTPError, URLError
+
+import pytest
 
 from contest_tools import atcoder
+
+
+pytestmark = pytest.mark.usefixtures("network_clock")
 
 
 class _DummyResponse:
@@ -46,6 +53,51 @@ def test_fetch_text_uses_resolved_cookie_path(monkeypatch, tmp_path: Path) -> No
     assert seen["cookie_path"] == cookie_path
     assert seen["url"] == "https://example.com/tasks/abc999_a"
     assert seen["timeout"] == 10
+
+
+def test_fetch_text_retries_429_with_retry_after(monkeypatch, network_clock):
+    headers = Message()
+    headers["Retry-After"] = "30"
+    calls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                raise HTTPError(request.full_url, 429, "Too Many Requests", headers, None)
+            return _DummyResponse(b"ok")
+
+    monkeypatch.setattr(atcoder, "_build_url_opener", lambda path: Opener())
+    assert atcoder._fetch_text("https://atcoder.jp/tasks") == "ok"
+    assert len(calls) == 2
+    assert network_clock.sleeps == [30]
+
+
+@pytest.mark.parametrize("code", [403, 404, 429])
+def test_fetch_text_limits_retries_and_preserves_http_errors(monkeypatch, network_clock, code):
+    calls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            raise HTTPError(request.full_url, code, "failure", Message(), None)
+
+    monkeypatch.setattr(atcoder, "_build_url_opener", lambda path: Opener())
+    with pytest.raises(SystemExit, match=f"HTTP {code} for https://atcoder.jp/tasks"):
+        atcoder._fetch_text("https://atcoder.jp/tasks")
+    assert len(calls) == (5 if code == 429 else 1)
+    assert network_clock.sleeps == ([5, 10, 20, 40] if code == 429 else [])
+
+
+def test_fetch_text_does_not_retry_url_errors(monkeypatch, network_clock):
+    class Opener:
+        def open(self, request, timeout):
+            raise URLError("offline")
+
+    monkeypatch.setattr(atcoder, "_build_url_opener", lambda path: Opener())
+    with pytest.raises(SystemExit, match="failed to fetch page: offline"):
+        atcoder._fetch_text("https://atcoder.jp/tasks")
+    assert network_clock.sleeps == []
 
 
 def test_resolve_cookie_path_prefers_environment_override(monkeypatch, tmp_path: Path) -> None:

@@ -12,6 +12,8 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener as urllib_
 from bs4 import BeautifulSoup
 from markdownify import markdownify as md
 
+from contest_tools.network import MAX_RATE_LIMIT_RETRIES, download_slot, wait_for_rate_limit
+
 
 class _TasksPageParser(HTMLParser):
     def __init__(self, contest_id: str) -> None:
@@ -124,13 +126,20 @@ def _fetch_text(url: str, *, cookie_path: Path | None = None) -> str:
     )
     opener = _build_url_opener(cookie_path)
 
-    try:
-        with opener.open(request, timeout=10) as response:
-            return response.read().decode("utf-8")
-    except HTTPError as exc:
-        raise SystemExit(f"failed to fetch page: HTTP {exc.code} for {url}") from exc
-    except URLError as exc:
-        raise SystemExit(f"failed to fetch page: {exc.reason}") from exc
+    retry = 0
+    while True:
+        try:
+            with download_slot(url), opener.open(request, timeout=10) as response:
+                return response.read().decode("utf-8")
+        except HTTPError as exc:
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            exc.close()
+            if exc.code != 429 or retry >= MAX_RATE_LIMIT_RETRIES:
+                raise SystemExit(f"failed to fetch page: HTTP {exc.code} for {url}") from exc
+            wait_for_rate_limit(url, retry, retry_after)
+            retry += 1
+        except URLError as exc:
+            raise SystemExit(f"failed to fetch page: {exc.reason}") from exc
 
 
 def _cleanup_markdown(markdown: str) -> str:

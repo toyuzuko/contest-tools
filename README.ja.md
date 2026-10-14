@@ -47,6 +47,7 @@ uv run ct submit
   - contest scaffold を作ります。
   - 既定で sample case を取得し、`problem.ja.md` と `problem.en.md` も生成します。
   - task set は contest id に応じた典型値を使い、`--tasks` で上書きできます。
+- 同じホストへのページ・サンプル取得には1秒以上の間隔を空けます（`ct add`・`ct fetch` も共通）。HTTP 429 時は5・10・20・40秒待って最大4回再試行し、ページ取得では `Retry-After` がそれより長い待機を指定していれば従います。
 - `--no-tests`
   - sample download を省略します。
 - `--no-statements`

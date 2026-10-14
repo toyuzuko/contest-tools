@@ -48,6 +48,7 @@ uv run ct submit
   - downloads sample cases by default
   - writes `problem.ja.md` and `problem.en.md` by default
   - uses common AtCoder task sets by default and can be overridden with `--tasks`
+- Page fetches and sample downloads to the same host are spaced at least one second apart (also for `ct add` and `ct fetch`). HTTP 429 triggers up to four retries with waits of 5, 10, 20, and 40 seconds; page fetches wait longer if `Retry-After` requests it.
 - `--no-tests`
   - skip sample download
 - `--no-statements`

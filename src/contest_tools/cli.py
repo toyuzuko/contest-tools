@@ -50,6 +50,7 @@ from contest_tools.main_versions import (
     resolve_main_version,
     save_main_version,
 )
+from contest_tools.network import MAX_RATE_LIMIT_RETRIES, download_slot, wait_for_rate_limit
 from contest_tools.submissions import (
     build_submission_state,
     extract_submission_url,
@@ -138,6 +139,20 @@ def _is_no_sample_download_error(exc: subprocess.CalledProcessError) -> bool:
     if not isinstance(output, str):
         return False
     return re.search(r"\b(?:sample not found|no sample cases? found|sample cases? not found)\b", output, re.IGNORECASE) is not None
+
+
+def _is_rate_limit_download_error(exc: subprocess.CalledProcessError) -> bool:
+    # oj prints requests' HTTPError; do not match a task URL merely containing 429.
+    for output in (exc.output, exc.stderr):
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        if isinstance(output, str) and re.search(
+            r"\b(?:429\s+Client Error|HTTP(?:\s+Error)?\s+429|429\s+Too Many Requests)\b",
+            output,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
 
 
 def get_default_oj_cookie_path() -> Path:
@@ -350,12 +365,23 @@ def clear_sample_files(task_dir: Path) -> None:
 
 def download_task_samples(url: str, task_dir: Path) -> None:
     clear_sample_files(task_dir)
-    try:
-        run_oj_command(["download", url, "-d", "test"], cwd=task_dir)
-    except subprocess.CalledProcessError as exc:
-        if not _is_no_sample_download_error(exc):
-            raise
-        print(f"No sample cases found for {url}; leaving {task_dir / 'test'} empty")
+    retry = 0
+    while True:
+        try:
+            with download_slot(url):
+                run_oj_command(["download", url, "-d", "test"], cwd=task_dir)
+            return
+        except subprocess.CalledProcessError as exc:
+            if _is_rate_limit_download_error(exc):
+                if retry >= MAX_RATE_LIMIT_RETRIES:
+                    raise
+                wait_for_rate_limit(url, retry)
+                retry += 1
+            elif _is_no_sample_download_error(exc):
+                print(f"No sample cases found for {url}; leaving {task_dir / 'test'} empty")
+                return
+            else:
+                raise
 
 
 def _build_ai_batch_task_dirs(contest_dir: Path) -> list[Path]:
