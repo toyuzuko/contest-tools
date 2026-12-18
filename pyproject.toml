@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "contest-tools"
 version = "0.1.0"
-description = "Python-first contest workflow tools for a local competitive programming workspace."
+description = "Python CLI for competitive programming with online-judge-tools and cplib."
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11,<3.12"
-dependencies = ["autoflake", "beautifulsoup4", "black", "cplib", "isort", "markdownify", "online-judge-tools"]
+dependencies = ["autoflake", "beautifulsoup4", "black", "cplib", "isort", "markdownify", "online-judge-tools>=11.5.1"]
 
 [project.scripts]
 ct = "contest_tools.cli:main"
@@ -24,4 +25,3 @@ contest_tools = ["assets/default/*.py"]
 
 [tool.uv.sources]
 cplib = { path = "../cplib", editable = true }
-online-judge-tools = { path = "../online-judge-tools", editable = true }

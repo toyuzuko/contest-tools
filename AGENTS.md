@@ -3,7 +3,7 @@
 ## Purpose
 - This repository owns the Python-first replacement for the old `acc`-shaped workflow.
 - It is intentionally thin: keep judge interaction in `oj` and keep code expansion in `cplib`.
-- Primary consumer repository: `~/GitHub/competitive-programming`.
+- Workspaces contain `contest-tools.toml` or a `contests/` directory.
 
 ## Scope
 - Implement short contest-oriented commands such as:
@@ -25,11 +25,9 @@
 - Do not let submission edge cases block local workflow improvements.
 
 ## External Dependencies
-- Expected sibling repositories under `~/GitHub/`:
-  - `cplib/`
-  - `online-judge-tools/`
-  - `competitive-programming/`
-- `online-judge-tools` is treated as a private fork and may carry local patches.
+- Keep a checkout of `cplib` at `../cplib` for its Python modules and expander.
+- Use the published `online-judge-tools` package. Keep local overrides in the consuming workspace.
+- Keep credentials and local workspace state out of Git. Use `contest-tools.example.toml` for examples.
 
 ## Current Design
 - `ct new` fetches contest metadata, creates task directories, downloads samples, and writes `problem.ja.md` / `problem.en.md`.

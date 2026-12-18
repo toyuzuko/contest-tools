@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from contest_tools import ai
 
 
@@ -257,16 +259,27 @@ def test_http_post_ollama_stream_enforces_total_deadline(monkeypatch) -> None:
     assert response.text == "partial"
 
 
+def test_provider_switch_uses_the_selected_model_only(tmp_path):
+    (tmp_path / "contest-tools.toml").write_text(
+        '[ai]\ndefault_provider = "ollama"\ndefault_model = "ollama-default"\n'
+    )
+    config = ai.load_ai_config(tmp_path)
+    assert ai.resolve_provider_and_model(config, provider=None, model=None) == ("ollama", "ollama-default")
+    with pytest.raises(SystemExit, match="ai.omlx.model"):
+        ai.resolve_provider_and_model(config, provider="omlx", model=None)
+    assert ai.resolve_provider_and_model(config, provider="omlx", model="local-mlx") == ("omlx", "local-mlx")
+
+
 def test_omlx_config_and_request(tmp_path, monkeypatch):
     (tmp_path / "contest-tools.toml").write_text(
         '[ai]\ndefault_provider = "oMLX"\nrequest_timeout = 42\n'
         '[ai.omlx]\nbase_url = "http://localhost:8000/v1/"\n'
-        'model = "Qwen3.8-Flash-Next-oQ4e-mtp"\n'
+        'model = "example-model"\n'
         'api_key_env = "TEST_OMLX_API_KEY"\n'
     )
     config = ai.load_ai_config(tmp_path)
     provider, model = ai.resolve_provider_and_model(config, provider=None, model=None)
-    assert (provider, model) == ("omlx", "Qwen3.8-Flash-Next-oQ4e-mtp")
+    assert (provider, model) == ("omlx", "example-model")
     monkeypatch.delenv("TEST_OMLX_API_KEY", raising=False)
     requests = []
 
@@ -288,8 +301,6 @@ def test_omlx_config_and_request(tmp_path, monkeypatch):
 
 
 def test_omlx_rejects_empty_output(monkeypatch):
-    import pytest
-
     for data in ({}, {"choices": []}, {"choices": [{"message": {"content": None}}]}):
         monkeypatch.setattr(ai, "_http_post_json", lambda *args, **kwargs: data)
         with pytest.raises(SystemExit, match="oMLX response did not include generated code"):
@@ -374,3 +385,33 @@ def test_prompt_preview_without_api_key(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert ai.SYSTEM_PROMPT.rstrip() in output
     assert "Use a heap." in output and "Example problem" in output
+
+
+@pytest.mark.parametrize(
+    "provider,endpoint,payload",
+    [
+        ("omlx", "http://localhost:8080/v1/models", {"data": [{"id": "b"}, {"id": "a"}, {"id": "a"}]}),
+        ("ollama", "http://localhost:11434/api/tags", {"models": [{"name": "a"}, {"name": "b"}]}),
+        ("openai", "https://api.openai.com/v1/models", {"data": [{"id": "a"}, {"id": "b"}]}),
+    ],
+)
+def test_list_provider_models_uses_provider_auth(tmp_path, monkeypatch, provider, endpoint, payload):
+    from io import BytesIO
+    import json
+
+    (tmp_path / "contest-tools.toml").write_text(
+        '[ai.omlx]\nbase_url = "http://localhost:8080/v1/"\napi_key = "local-test"\n'
+    )
+    monkeypatch.setenv("OMLX_API_KEY", "not-the-inline-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-test")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    expected = {"omlx": "Bearer local-test", "ollama": None, "openai": "Bearer openai-test"}
+
+    def get(request, timeout):
+        assert request.full_url == endpoint and request.get_method() == "GET"
+        assert request.get_header("Authorization") == expected[provider]
+        assert "Authorization" not in request.headers
+        return BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(ai.urllib.request, "urlopen", get)
+    assert ai.list_provider_models(ai.load_ai_config(tmp_path), provider) == ["a", "b"]

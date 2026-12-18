@@ -3,74 +3,116 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from contest_tools.templates import CONFIG_FILE_NAME, load_contests_dir
+
 
 def find_workspace_root(start: Path) -> Path | None:
     start = start.resolve()
-    for candidate in [start, *start.parents]:
-        if (candidate / "contests").is_dir():
+    fallback = None
+    for candidate in (start, *start.parents):
+        if (candidate / CONFIG_FILE_NAME).is_file():
             return candidate
-    return None
+        if fallback is None and (candidate / "contests").is_dir():
+            fallback = candidate
+        # An external contest cannot find its workspace by walking up the tree.
+        metadata_path = candidate / "contest.cp.json"
+        if metadata_path.is_file():
+            link = load_json(metadata_path).get("workspace_root")
+            if isinstance(link, str):
+                root = (candidate / link).resolve()
+                if (root / CONFIG_FILE_NAME).is_file() and load_contests_dir(root) == candidate.parent:
+                    return root
+    return fallback
 
 
 def require_workspace_root(start: Path, explicit: str | None) -> Path:
     if explicit is not None:
         root = Path(explicit).expanduser().resolve()
-        contests_dir = root / "contests"
-        if not contests_dir.is_dir():
-            raise SystemExit(f"workspace does not contain contests/: {root}")
+        if not root.is_dir():
+            raise SystemExit(f"workspace directory not found: {root}")
         return root
     root = find_workspace_root(start)
     if root is None:
-        raise SystemExit("failed to locate workspace root; use --workspace")
+        raise SystemExit("failed to locate workspace root; use --workspace or create contest-tools.toml")
     return root
+
+
+def contest_path(root: Path, contest_id: str, *, for_new: bool = False) -> Path:
+    if not contest_id or contest_id in {".", ".."} or Path(contest_id).name != contest_id:
+        raise SystemExit(f"invalid contest id: {contest_id}")
+    path = load_contests_dir(root) / contest_id
+    if for_new or path.is_dir():
+        return path
+    legacy = root / "contests" / contest_id
+    if legacy.is_dir():
+        return legacy
+    raise SystemExit(f"contest directory not found: {path}")
 
 
 def find_contest_dir(start: Path) -> Path | None:
     start = start.resolve()
-    for candidate in [start, *start.parents]:
-        if candidate.parent.name == "contests" and candidate.is_dir():
-            return candidate
+    root = find_workspace_root(start)
+    if root is None:
+        return None
+    configured = load_contests_dir(root)
+    legacy = root / "contests"
+    # Prefer the more specific base when one path contains the other.
+    for base in sorted({configured, legacy}, key=lambda path: len(path.parts), reverse=True):
+        if start.is_relative_to(base):
+            parts = start.relative_to(base).parts
+            if not parts:
+                return None
+            contest = base / parts[0]
+            if configured.is_relative_to(contest) or root.is_relative_to(contest):
+                return None
+            return contest if contest.is_dir() else None
     return None
 
 
 def require_contest_dir(start: Path, explicit: str | None) -> Path:
-    if explicit is not None:
-        contest_dir = Path(explicit).expanduser().resolve()
-        if not contest_dir.is_dir():
-            raise SystemExit(f"contest directory not found: {contest_dir}")
-        if contest_dir.parent.name != "contests":
-            raise SystemExit(f"contest directory must live directly under contests/: {contest_dir}")
-        return contest_dir
-    contest_dir = find_contest_dir(start)
-    if contest_dir is None:
-        raise SystemExit("failed to locate contest directory; run from contests/<contest>/... or use --contest-dir")
+    path = Path(explicit).expanduser().resolve() if explicit is not None else start
+    contest_dir = find_contest_dir(path)
+    if contest_dir is None or (explicit is not None and path != contest_dir):
+        raise SystemExit(f"failed to locate contest directory at {path}; run inside a contest or use --contest-dir")
     return contest_dir
 
 
 def find_task_dir(start: Path) -> Path | None:
     start = start.resolve()
-    for candidate in [start, *start.parents]:
-        if (
-            candidate.is_dir()
-            and candidate.parent.parent.name == "contests"
-            and candidate.parent.is_dir()
-        ):
-            return candidate
-    return None
+    contest = find_contest_dir(start)
+    if contest is None or start == contest:
+        return None
+    task = contest / start.relative_to(contest).parts[0]
+    return task if task.is_dir() else None
 
 
 def require_task_dir(start: Path, explicit: str | None) -> Path:
-    if explicit is not None:
-        task_dir = Path(explicit).expanduser().resolve()
-        if not task_dir.is_dir():
-            raise SystemExit(f"task directory not found: {task_dir}")
-        if task_dir.parent.parent.name != "contests":
-            raise SystemExit(f"task directory must live under contests/<contest>/: {task_dir}")
-        return task_dir
-    task_dir = find_task_dir(start)
-    if task_dir is None:
-        raise SystemExit("failed to locate task directory; run from contests/<contest>/<task>/... or use --task-dir")
+    path = Path(explicit).expanduser().resolve() if explicit is not None else start
+    task_dir = find_task_dir(path)
+    if task_dir is None or (explicit is not None and path != task_dir):
+        raise SystemExit(f"failed to locate task directory at {path}; run inside a task or use --task-dir")
     return task_dir
+
+
+def resolve_open_task_dir(start: Path, contest_dir_arg: str | None, label: str | None) -> tuple[Path, Path]:
+    if label is None:
+        task_dir = find_task_dir(start)
+        if task_dir is None:
+            raise SystemExit("label is required unless `ct open` is run inside a task directory")
+        return task_dir.parent, task_dir
+
+    contest_id, separator, task_label = label.rpartition("/")
+    if separator:
+        if not contest_id or not task_label:
+            raise SystemExit(f"invalid open target: {label}")
+        if contest_dir_arg is not None:
+            raise SystemExit("cannot combine --contest-dir with contest/label open target")
+        contest_dir = contest_path(require_workspace_root(start, None), contest_id)
+    else:
+        contest_dir = require_contest_dir(start, contest_dir_arg)
+    mapping = discover_task_mapping(contest_dir)
+    normalized = normalize_label(task_label)
+    return contest_dir, contest_dir / mapping.get(normalized, normalized)
 
 
 def default_task_labels(contest_id: str) -> list[str]:
@@ -138,6 +180,9 @@ def build_project_metadata(contest: dict, tasks: list[dict], *, ai_policy: dict 
         "id": contest["id"],
         "source": "contest-tools",
     }
+    for key in ("start_time", "end_time"):
+        if contest.get(key):
+            contest_metadata[key] = contest[key]
     title = contest.get("title")
     if isinstance(title, str) and title:
         contest_metadata["title"] = title
@@ -195,7 +240,7 @@ def discover_task_mapping(contest_dir: Path) -> dict[str, str]:
 
     inferred: dict[str, str] = {}
     for child in sorted(contest_dir.iterdir()):
-        if child.is_dir() and child.name != "test":
+        if child.is_dir() and child.name != "test" and not child.name.startswith("."):
             inferred[normalize_label(child.name)] = child.name
     return inferred
 

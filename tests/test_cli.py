@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-from contest_tools import cli
+from contest_tools import cli, safety
 from contest_tools import ai
 from contest_tools import main_versions
 from contest_tools import submissions
@@ -25,10 +25,15 @@ def write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+PAST = {"start_time": "2020-01-01T00:00:00Z", "end_time": "2020-01-01T02:00:00Z"}
+
+
 def build_workspace(tmp_path: Path, contest_id: str = "abc999") -> tuple[Path, Path]:
     workspace = tmp_path / "workspace"
     contest_dir = workspace / "contests" / contest_id
     contest_dir.mkdir(parents=True)
+    if contest_id == "awc001":
+        write_json(contest_dir / "contest.cp.json", {"contest": {"id": contest_id, **PAST}})
     return workspace, contest_dir
 
 
@@ -151,14 +156,20 @@ def test_download_task_samples_still_fails_on_other_oj_errors(
 ) -> None:
     task_dir = tmp_path / "A"
     (task_dir / "test").mkdir(parents=True)
+    for name in ("sample-1.in", "sample-1.out", "sample-notes.md", "sample-extra.in"):
+        (task_dir / "test" / name).write_text("old")
 
     def fake_run_oj_command(args: list[str], *, cwd: Path | None = None) -> None:
+        (Path(args[args.index("-d") + 1]) / "sample-1.in").write_text("partial")
         raise subprocess.CalledProcessError(1, ["oj", *args], output='ERROR: The URL "https://example.com" is not supported\n')
 
     monkeypatch.setattr(cli, "run_oj_command", fake_run_oj_command)
 
     with pytest.raises(subprocess.CalledProcessError):
         cli.download_task_samples("https://example.com", task_dir)
+    assert list(task_dir.iterdir()) == [task_dir / "test"]
+    for name in ("sample-1.in", "sample-1.out", "sample-notes.md", "sample-extra.in"):
+        assert (task_dir / "test" / name).read_text() == "old"
 
 
 @pytest.mark.parametrize("as_bytes", [False, True])
@@ -168,20 +179,38 @@ def test_download_samples_retries_rate_limit(tmp_path, monkeypatch, network_cloc
     (task_dir / "test").mkdir(parents=True)
     custom_case = task_dir / "test" / "custom.in"
     custom_case.write_text("keep\n")
+    (task_dir / "test/sample-notes.md").write_text("notes")
+    (task_dir / "test/sample-extra.out").write_text("custom")
+    (task_dir / "test/sample-1.in").write_text("old")
+    (task_dir / "test/sample-2.out").write_text("obsolete")
 
     def download(args, *, cwd):
         calls.append((args, cwd))
+        staging = Path(args[args.index("-d") + 1])
+        assert staging.parent == task_dir and staging != task_dir / "test"
+        assert (task_dir / "test/sample-1.in").read_text() == "old"
         if len(calls) <= 2:
+            (staging / "sample-3.in").write_text("partial")
             output = "[ERROR] 429 Client Error: Too Many Requests for url: https://atcoder.jp/tasks"
             raise subprocess.CalledProcessError(1, args, output=output.encode() if as_bytes else output)
-        (cwd / "test" / "sample-1.in").write_text("1\n")
+        (staging / "sample-1.in").write_text("1\n")
+        (staging / "sample-1.out").write_text("2\n")
 
     monkeypatch.setattr(cli, "run_oj_command", download)
     cli.download_task_samples("https://atcoder.jp/tasks", task_dir)
     assert len(calls) == 3
-    assert all(call == (["download", "https://atcoder.jp/tasks", "-d", "test"], task_dir) for call in calls)
+    for args, cwd in calls:
+        assert cwd == task_dir
+        assert args[:3] == ["download", "https://atcoder.jp/tasks", "-d"]
+        assert args[4:] == ["-f", "sample-%i.%e"]
+        assert not Path(args[3]).exists()
     assert network_clock.sleeps == [5, 10]
     assert custom_case.read_text() == "keep\n"
+    assert (task_dir / "test/sample-notes.md").read_text() == "notes"
+    assert (task_dir / "test/sample-extra.out").read_text() == "custom"
+    assert not (task_dir / "test/sample-2.out").exists()
+    assert not (task_dir / "test/sample-3.in").exists()
+    assert (task_dir / "test/sample-1.out").read_text() == "2\n"
     assert (task_dir / "test" / "sample-1.in").read_text() == "1\n"
 
 
@@ -233,8 +262,7 @@ def test_new_many_tasks_recovers_from_statement_and_sample_rate_limits(tmp_path,
         attempts[("sample", url)] += 1
         if url.endswith("task_T30") and attempts[("sample", url)] == 1:
             raise subprocess.CalledProcessError(1, args, output="429 Client Error: Too Many Requests")
-        (cwd / "test").mkdir(exist_ok=True)
-        (cwd / "test" / "sample-1.in").write_text("1\n")
+        (Path(args[args.index("-d") + 1]) / "sample-1.in").write_text("1\n")
 
     monkeypatch.setattr(atcoder, "_build_url_opener", lambda path: Opener())
     monkeypatch.setattr(cli, "run_oj_command", download)
@@ -260,7 +288,7 @@ def test_new_can_write_ai_policy_into_contest_metadata(
         cli,
         "fetch_contest_metadata",
         lambda contest_id: (
-            {"id": contest_id, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
+            {"id": contest_id, **PAST, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
             [{"label": "A", "id": f"{contest_id}_a", "title": "A", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_a"}],
         ),
     )
@@ -302,7 +330,7 @@ def test_new_can_generate_test_and_submit_ai_for_all_created_tasks(
         cli,
         "fetch_contest_metadata",
         lambda contest_id: (
-            {"id": contest_id, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
+            {"id": contest_id, **PAST, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
             [
                 {"label": "A", "id": f"{contest_id}_a", "title": "A", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_a"},
                 {"label": "B", "id": f"{contest_id}_b", "title": "B", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_b"},
@@ -318,10 +346,12 @@ def test_new_can_generate_test_and_submit_ai_for_all_created_tasks(
             [
                 "new",
                 "awc001",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--ai-submission",
                 "allowed",
                 "--ai-solve-all",
+                "--provider", "omlx",
+                "--model", "local-model",
                 "--test",
                 "--submit",
                 "--ai-confirm-execute-all",
@@ -340,6 +370,7 @@ def test_new_can_generate_test_and_submit_ai_for_all_created_tasks(
     assert "=== AI Batch Success: B ===" in out
     assert "AI batch summary for awc001:" in out
     assert [Path(args.task_dir).name for args in launched] == ["A", "B"]
+    assert all((args.provider, args.model) == ("omlx", "local-model") for args in launched)
     assert all(args.confirm_execute == "ALLOW-AI-CODEGEN" for args in launched)
     assert all(args.confirm_submit == "SUBMIT-AI-TO-ATCODER" for args in launched)
     assert all(args.test is True for args in launched)
@@ -366,7 +397,7 @@ def test_new_ai_all_test_mode_does_not_require_allowed_ai_submission(
         cli,
         "fetch_contest_metadata",
         lambda contest_id: (
-            {"id": contest_id, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
+            {"id": contest_id, **PAST, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
             [{"label": "A", "id": f"{contest_id}_a", "title": "A", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_a"}],
         ),
     )
@@ -379,7 +410,7 @@ def test_new_ai_all_test_mode_does_not_require_allowed_ai_submission(
             [
                 "new",
                 "awc001",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--ai-solve-all",
                 "--test",
                 "--ai-confirm-execute-all",
@@ -406,7 +437,7 @@ def test_new_ai_solve_all_continues_after_task_failure_and_reports_summary(
         cli,
         "fetch_contest_metadata",
         lambda contest_id: (
-            {"id": contest_id, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
+            {"id": contest_id, **PAST, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
             [
                 {"label": "A", "id": f"{contest_id}_a", "title": "A", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_a"},
                 {"label": "B", "id": f"{contest_id}_b", "title": "B", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_b"},
@@ -431,7 +462,7 @@ def test_new_ai_solve_all_continues_after_task_failure_and_reports_summary(
             [
                 "new",
                 "awc001",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--ai-solve-all",
                 "--test",
                 "--ai-confirm-execute-all",
@@ -465,7 +496,7 @@ def test_new_ai_solve_all_can_run_tasks_in_parallel(
         cli,
         "fetch_contest_metadata",
         lambda contest_id: (
-            {"id": contest_id, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
+            {"id": contest_id, **PAST, "title": "AtCoder Weekday Contest 001", "url": f"https://atcoder.jp/contests/{contest_id}"},
             [
                 {"label": "A", "id": f"{contest_id}_a", "title": "A", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_a"},
                 {"label": "B", "id": f"{contest_id}_b", "title": "B", "url": f"https://atcoder.jp/contests/{contest_id}/tasks/{contest_id}_b"},
@@ -493,7 +524,7 @@ def test_new_ai_solve_all_can_run_tasks_in_parallel(
             [
                 "new",
                 "awc001",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--ai-solve-all",
                 "--parallel",
                 "2",
@@ -524,7 +555,7 @@ def test_ai_solve_uses_absolute_script_path_for_test_from_non_task_cwd(
     monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: ai.AIResponse(text="print('ok')\n"))
     monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
 
-    assert cli.main(["ai", "solve", "--task-dir", str(task_dir), "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--task-dir", str(task_dir), "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert len(tested) == 1
     assert tested[0].script == str(task_dir / "ai.main.py")
@@ -535,7 +566,23 @@ def test_new_ai_all_submit_requires_allowed_ai_submission(tmp_path: Path, monkey
     monkeypatch.chdir(workspace)
 
     with pytest.raises(SystemExit, match="requires --ai-submission allowed"):
-        cli.main(["new", "awc001", "--allow-ai", "--ai-solve-all", "--test", "--submit"])
+        cli.main(["new", "awc001", "--practice", "--allow-ai", "--ai-solve-all", "--test", "--submit"])
+
+
+@pytest.mark.parametrize("options", [[], ["--cases", "1"]])
+def test_random_test_propagates_wrong_answer(tmp_path, monkeypatch, options):
+    _, contest = build_workspace(tmp_path)
+    task = contest / "A"
+    task.mkdir()
+    monkeypatch.chdir(task)
+    assert cli.main(["random", "init"]) == 0
+    tester = task / "tester.py"
+    tester.write_text(tester.read_text().replace("num_of_cases=100", "num_of_cases=1"))
+    (task / "main.py").write_text("print('wrong')\n")
+    assert cli.main(["random", "test", *options]) == 1
+    assert Path.cwd() == task
+    (task / "main.py").write_text("print(input())\n")
+    assert cli.main(["random", "test", *options]) == 0
 
 
 def test_random_test_cli_overrides_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -564,8 +611,9 @@ def test_random_test_cli_overrides_config(tmp_path: Path, monkeypatch: pytest.Mo
 
     received: dict[str, object] = {}
 
-    def fake_run_tester(**kwargs: object) -> None:
+    def fake_run_tester(**kwargs: object) -> bool:
         received.update(kwargs)
+        return True
 
     import cplib.tools.tester
 
@@ -644,7 +692,28 @@ def test_open_can_launch_vscode_without_printing(tmp_path: Path, monkeypatch: py
     assert cli.main(["open", "A", "--code", "--no-print-path"]) == 0
 
     assert capsys.readouterr().out == ""
-    assert launched == [(["/usr/bin/code", str(task_dir)], None)]
+    assert launched == [(["/usr/bin/code", *safety.CONTEST_FLAGS, str(task_dir)], None)]
+
+
+def test_vscode_overrides_default_editor_and_can_reuse_window(tmp_path, monkeypatch):
+    workspace, contest = build_workspace(tmp_path)
+    task = contest / "A"
+    task.mkdir()
+    (task / "main.py").touch()
+    (workspace / "contest-tools.toml").write_text(
+        '[open]\ndefault_layout = "nvim"\n[open.layouts.nvim]\ncommand = ["nvim", "{main_py}"]\n'
+        '[switch.layouts.vscode]\ncommand = ["code", "--reuse-window", "{problem_ja_md}", "{main_py}"]\n'
+    )
+    launched = []
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(cli, "run_checked", lambda cmd, cwd=None: launched.append((cmd, cwd)))
+    assert cli.main(["open", "abc999/A", "--file", "main.py", "--code"]) == 0
+    assert cli.main(["switch", "abc999/A", "--layout", "vscode"]) == 0
+    assert launched == [
+        (["/usr/bin/code", *safety.CONTEST_FLAGS, str(task / "main.py")], None),
+        (["code", *safety.CONTEST_FLAGS, "--reuse-window", str(task / "problem.ja.md"), str(task / "main.py")], task),
+    ]
 
 
 def test_open_can_run_configured_layout_from_task_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1426,6 +1495,154 @@ def test_test_watch_requires_submit(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         cli.main(["test", "--watch"])
 
 
+@pytest.mark.parametrize("command", [["test"], ["test", "--ahc"], ["ahc", "run"]])
+def test_no_expand_runs_and_copies_source_without_touching_output(tmp_path, monkeypatch, command):
+    _, contest = build_workspace(tmp_path)
+    task = contest / "A"
+    task.mkdir()
+    source = task / "solution.py"
+    source.write_text("import cplib\n")
+    output = task / "submit.py"
+    output.write_text("previous submission\n")
+    tested = []
+    copied = []
+
+    def run_oj(cmd, *, cwd):
+        assert cmd[3] == "t"
+        assert cmd[cmd.index("-c") + 1] == f"{sys.executable} solution.py"
+        tested.append(cwd / "solution.py")
+        return ""
+
+    monkeypatch.chdir(task)
+    monkeypatch.setattr(cli, "locate_cplib_expander", lambda start: pytest.fail("unexpected expansion"))
+    monkeypatch.setattr(cli, "run_checked_live", run_oj)
+    monkeypatch.setattr(cli, "_run_ahc_batch_test", lambda args, task_dir, script_path: tested.append(script_path) or 0)
+    monkeypatch.setattr(cli, "copy_to_clipboard", copied.append)
+    assert cli.main([*command, "solution.py", "--no-expand"]) == 0
+    assert tested == copied == [source]
+    assert output.read_text() == "previous submission\n"
+
+
+@pytest.mark.parametrize("option", ["--include-original", "--strip-comments", "--submit"])
+def test_no_expand_rejects_conflicting_options_for_cplib(tmp_path, monkeypatch, option):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "main.py").write_text("import cplib\n")
+    monkeypatch.setattr(cli, "run_checked_live", lambda *a, **kw: pytest.fail("unexpected oj invocation"))
+    with pytest.raises(SystemExit, match="--no-expand cannot be combined"):
+        cli.main(["test", "--no-expand", option])
+
+
+@pytest.mark.parametrize("flags", [["--include-original"], ["--strip-comments"], ["--include-original", "--strip-comments"]])
+@pytest.mark.parametrize("command", [["test", "--submit"], ["test", "--ahc"], ["ahc", "run"], ["expand"], ["submit"]])
+def test_expander_options_reach_expander_once(tmp_path, monkeypatch, command, flags):
+    _, contest = build_workspace(tmp_path)
+    task = contest / "A"
+    task.mkdir()
+    source = task / "main.py"
+    source.write_text("import cplib\n")
+    output = task / "expanded.py"
+    expander = tmp_path / "expander.sh"
+    calls = []
+    tested = []
+    submitted = []
+
+    def expand(cmd, *, cwd):
+        calls.append((cmd, cwd))
+        output.write_text("# https://github.com/toyuzuko/cplib\nprint(1)\n")
+
+    def run_oj(cmd, *, cwd):
+        if cmd[3] == "submit":
+            assert Path(cmd[-1]).read_bytes() == output.read_bytes()
+            submitted.append(cwd / Path(cmd[-1]).name)
+            return "https://atcoder.jp/contests/abc999/submissions/1"
+        assert cmd[cmd.index("-c") + 1] == f"{sys.executable} expanded.py"
+        tested.append(cwd / "expanded.py")
+        return ""
+
+    monkeypatch.chdir(task)
+    monkeypatch.setattr(cli, "locate_cplib_expander", lambda start: expander)
+    monkeypatch.setattr(cli, "run_checked", expand)
+    monkeypatch.setattr(cli, "run_checked_live", run_oj)
+    monkeypatch.setattr(cli, "_run_ahc_batch_test", lambda args, task_dir, script_path: tested.append(script_path) or 0)
+    monkeypatch.setattr(cli, "copy_to_clipboard", lambda path: None)
+    assert cli.main([*command, "--output", output.name, *flags]) == 0
+    assert calls == [([str(expander), *flags, str(source), str(output)], task)]
+    assert tested == ([output] if command[0] in ("test", "ahc") else [])
+    assert submitted == ([output] if command[0] == "submit" or "--submit" in command else [])
+
+
+@pytest.mark.parametrize("cplib_location", ["workspace", "sibling", "tooling"])
+@pytest.mark.parametrize("expander_path", ["expander.sh", "expander/cplib-expander.sh"])
+def test_test_finds_cplib_expander_and_tests_expanded_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cplib_location: str, expander_path: str
+) -> None:
+    workspace, contest_dir = build_workspace(tmp_path)
+    task_dir = contest_dir / "A"
+    task_dir.mkdir()
+    main_path = task_dir / "main.py"
+    main_path.write_text("from cplib.datastructure.dsu import DisjointSetUnion\n", encoding="utf-8")
+    output_path = task_dir / "submit.py"
+
+    tooling_dir = tmp_path / "tooling"
+    monkeypatch.setattr(cli, "__file__", str(tooling_dir / "contest-tools" / "src" / "contest_tools" / "cli.py"))
+    cplib_root = {"workspace": workspace, "sibling": tmp_path, "tooling": tooling_dir}[cplib_location] / "cplib"
+    expander = cplib_root / expander_path
+    expander.parent.mkdir(parents=True)
+    expander.touch()
+    expander.chmod(0o755)
+    if expander_path == "expander.sh":
+        # Prefer the current entry point even if the old script is still present.
+        legacy_expander = cplib_root / "expander" / "cplib-expander.sh"
+        legacy_expander.parent.mkdir()
+        legacy_expander.touch()
+        legacy_expander.chmod(0o755)
+
+    executed: list[tuple[list[str], Path | None]] = []
+
+    def fake_run_checked(cmd: list[str], *, cwd: Path | None = None) -> None:
+        assert cmd == [str(expander), str(main_path), str(output_path)]
+        assert cwd == task_dir
+        output_path.write_text("print('expanded')\n", encoding="utf-8")
+
+    monkeypatch.delenv("CPLIB_EXPANDER", raising=False)
+    monkeypatch.chdir(task_dir)
+    monkeypatch.setattr(cli, "run_checked", fake_run_checked)
+    monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: executed.append((cmd, cwd)) or "")
+
+    assert cli.main(["test", "--no-copy"]) == 0
+    assert output_path.read_text(encoding="utf-8") == "print('expanded')\n"
+    assert len(executed) == 1
+    cmd, cwd = executed[0]
+    assert cmd[:4] == [sys.executable, "-m", "onlinejudge_command.main", "t"]
+    assert cmd[cmd.index("-c") + 1] == f"{sys.executable} submit.py"
+    assert cwd == task_dir
+
+
+def test_expander_checks_permissions_and_resolves_relative_override(tmp_path, monkeypatch, capsys):
+    workspace, contest = build_workspace(tmp_path)
+    task = contest / "A"
+    task.mkdir()
+    (task / "main.py").write_text("import cplib\n")
+    root = workspace / "cplib"
+    (root / "expander").mkdir(parents=True)
+    legacy = root / "expander/cplib-expander.sh"
+    legacy.touch(mode=0o755)
+    current = root / "expander.sh"
+    current.write_text('#!/bin/sh\nprintf "print(42)\\n" > "$2"\n')
+    current.chmod(0o644)
+    monkeypatch.chdir(workspace)
+    monkeypatch.delenv("CPLIB_EXPANDER", raising=False)
+    assert cli.locate_cplib_expander(task) == legacy
+    monkeypatch.setenv("CPLIB_EXPANDER", "cplib/expander.sh")
+    assert cli.main(["doctor"]) == 1
+    assert "[NG] cplib-expander" in capsys.readouterr().out
+    current.chmod(0o755)
+    assert cli.locate_cplib_expander(task) == current
+    monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd: "")
+    assert cli.main(["test", "contests/abc999/A/main.py", "--no-copy"]) == 0
+    assert (task / "submit.py").read_text() == "print(42)\n"
+
+
 def test_test_submits_expanded_artifact_when_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _workspace, contest_dir = build_workspace(tmp_path, "abc999")
     task_dir = contest_dir / "A"
@@ -1865,7 +2082,7 @@ def test_ai_solve_all_can_run_batch_from_contest_dir(
     write_json(
         contest_dir / "contest.cp.json",
         {
-            "contest": {"id": "awc001", "source": "contest-tools"},
+            "contest": {"id": "awc001", "source": "contest-tools", **PAST},
             "tasks": [
                 {"label": "A", "directory": {"path": "A", "testdir": "test", "submit": "main.py"}},
                 {"label": "B", "directory": {"path": "B", "testdir": "test", "submit": "main.py"}},
@@ -1884,7 +2101,7 @@ def test_ai_solve_all_can_run_batch_from_contest_dir(
                 "ai",
                 "solve",
                 "--all",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--test",
                 "--confirm-execute",
                 "ALLOW-AI-CODEGEN",
@@ -1913,7 +2130,7 @@ def test_ai_solve_all_can_run_in_parallel(tmp_path: Path, monkeypatch: pytest.Mo
     write_json(
         contest_dir / "contest.cp.json",
         {
-            "contest": {"id": "awc001", "source": "contest-tools"},
+            "contest": {"id": "awc001", "source": "contest-tools", **PAST},
             "tasks": [
                 {"label": "A", "directory": {"path": "A", "testdir": "test", "submit": "main.py"}},
                 {"label": "B", "directory": {"path": "B", "testdir": "test", "submit": "main.py"}},
@@ -1941,7 +2158,7 @@ def test_ai_solve_all_can_run_in_parallel(tmp_path: Path, monkeypatch: pytest.Mo
                 "ai",
                 "solve",
                 "--all",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--parallel",
                 "2",
                 "--confirm-execute",
@@ -1959,7 +2176,7 @@ def test_ai_solve_all_submit_requires_test(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.chdir(contest_dir)
 
     with pytest.raises(SystemExit, match="`ct ai solve --all --submit` also requires --test"):
-        cli.main(["ai", "solve", "--all", "--allow-ai", "--submit", "--confirm-execute", "ALLOW-AI-CODEGEN"])
+        cli.main(["ai", "solve", "--all", "--practice", "--allow-ai", "--submit", "--confirm-execute", "ALLOW-AI-CODEGEN"])
 
 
 def test_ai_solve_generates_output_after_explicit_confirmation(
@@ -1984,7 +2201,7 @@ def test_ai_solve_generates_output_after_explicit_confirmation(
     monkeypatch.setattr("builtins.input", lambda prompt: "ALLOW-AI-CODEGEN")
     monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: ai.AIResponse(text="print('ok')\n"))
 
-    assert cli.main(["ai", "solve", "--allow-ai"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai"]) == 0
 
     out = capsys.readouterr().out
     assert "Generated AI solution:" in out
@@ -2010,7 +2227,7 @@ def test_ai_solve_rejects_generated_code_that_fails_safety_checks(tmp_path: Path
             [
                 "ai",
                 "solve",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--confirm-execute",
                 "ALLOW-AI-CODEGEN",
             ]
@@ -2044,7 +2261,7 @@ def test_ai_solve_retries_after_safety_check_failure(tmp_path: Path, monkeypatch
     monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
     monkeypatch.setattr(cli, "command_test", lambda args: 0)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert len(prompts) == 2
     assert "banned import: os" in prompts[1]
@@ -2083,7 +2300,7 @@ def test_ai_solve_retries_after_generation_timeout_with_partial_output(tmp_path:
     monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
     monkeypatch.setattr(cli, "command_test", lambda args: 0)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert len(prompts) == 2
     assert "timed out before completion" in prompts[1]
@@ -2100,7 +2317,7 @@ def test_ai_solve_can_test_and_submit_when_policy_allows_it(
     write_json(
         contest_dir / "contest.cp.json",
         {
-            "contest": {"id": "awc001", "source": "contest-tools"},
+            "contest": {"id": "awc001", "source": "contest-tools", **PAST},
             "ai_policy": {"submission": "allowed", "notes": "checked manually"},
             "tasks": [
                 {
@@ -2113,19 +2330,17 @@ def test_ai_solve_can_test_and_submit_when_policy_allows_it(
     )
 
     tested: list[argparse.Namespace] = []
-    submitted: list[argparse.Namespace] = []
-
     monkeypatch.chdir(task_dir)
     monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: ai.AIResponse(text="print('ok')\n"))
     monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
-    monkeypatch.setattr(cli, "command_submit", lambda args: submitted.append(args) or 0)
+    monkeypatch.setattr(cli, "run_checked_live", lambda *a, **kw: pytest.fail("dry run must not submit"))
 
     assert (
         cli.main(
             [
                 "ai",
                 "solve",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--confirm-execute",
                 "ALLOW-AI-CODEGEN",
                 "--test",
@@ -2142,8 +2357,8 @@ def test_ai_solve_can_test_and_submit_when_policy_allows_it(
     out = capsys.readouterr().out
     assert "Generated AI solution:" in out
     assert tested[0].script == str(task_dir / "ai.main.py")
-    assert submitted[0].script == "ai.main.py"
-    assert submitted[0].dry_run is True
+    assert f"Resolved submit file: {task_dir / 'ai.main.py'}" in out
+    assert "Dry run command:" in out
 
 
 def test_ai_solve_blocks_submit_without_allowed_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2154,7 +2369,7 @@ def test_ai_solve_blocks_submit_without_allowed_policy(tmp_path: Path, monkeypat
     write_json(
         contest_dir / "contest.cp.json",
         {
-            "contest": {"id": "awc001", "source": "contest-tools"},
+            "contest": {"id": "awc001", "source": "contest-tools", **PAST},
             "tasks": [
                 {
                     "label": "A",
@@ -2174,7 +2389,7 @@ def test_ai_solve_blocks_submit_without_allowed_policy(tmp_path: Path, monkeypat
             [
                 "ai",
                 "solve",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--confirm-execute",
                 "ALLOW-AI-CODEGEN",
                 "--submit",
@@ -2219,7 +2434,7 @@ def test_ai_solve_retries_after_sample_test_failure(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
     monkeypatch.setattr(cli, "command_test", fake_command_test)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert test_calls["count"] == 2
     assert len(prompts) == 2
@@ -2245,7 +2460,7 @@ def test_ai_solve_uses_float_directive_for_auto_test(tmp_path: Path, monkeypatch
     )
     monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert tested[0].error == "1e-6"
     generated = (task_dir / "ai.main.py").read_text(encoding="utf-8")
@@ -2265,7 +2480,7 @@ def test_ai_solve_test_path_populates_test_namespace_fields(tmp_path: Path, monk
     monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: executed.append((cmd, cwd)) or "")
     monkeypatch.setattr(cli, "copy_to_clipboard", lambda path: None)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert len(executed) == 1
     assert executed[0][1] == task_dir
@@ -2295,7 +2510,7 @@ def test_ai_solve_generates_special_judge_when_directive_requests_it(tmp_path: P
     monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
     monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert len(prompts) == 2
     assert tested[0].judge_command.endswith(" spj.py")
@@ -2320,7 +2535,7 @@ def test_ai_solve_generates_interactive_judge_when_directive_requests_it(tmp_pat
     monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: next(responses))
     monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
 
-    assert cli.main(["ai", "solve", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
+    assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert tested[0].interactive_judge.endswith(" interactive_judge.py")
     assert (task_dir / "interactive_judge.py").is_file()
@@ -2346,7 +2561,7 @@ def test_ai_solve_retries_after_submission_verdict_failure(
     write_json(
         contest_dir / "contest.cp.json",
         {
-            "contest": {"id": "awc001", "source": "contest-tools"},
+            "contest": {"id": "awc001", "source": "contest-tools", **PAST},
             "ai_policy": {"submission": "allowed"},
             "tasks": [
                 {
@@ -2393,21 +2608,16 @@ def test_ai_solve_retries_after_submission_verdict_failure(
     def fake_command_test(args: argparse.Namespace) -> int:
         return 0
 
-    def fake_command_submit(args: argparse.Namespace) -> int:
+    def fake_oj(cmd, *, cwd):
+        assert cmd[3] == "submit" and Path(cmd[-1]).name == "ai.main.py"
+        assert cwd == task_dir
         submit_calls["count"] += 1
-        submissions.save_latest_submission_state(
-            task_dir,
-            {
-                "submission_url": f"https://atcoder.jp/contests/awc001/submissions/{submit_calls['count']}",
-                "submission_id": str(submit_calls["count"]),
-            },
-        )
-        return 0
+        return f"https://atcoder.jp/contests/awc001/submissions/{submit_calls['count']}"
 
     monkeypatch.chdir(task_dir)
     monkeypatch.setattr(cli, "generate_solution", fake_generate_solution)
     monkeypatch.setattr(cli, "command_test", fake_command_test)
-    monkeypatch.setattr(cli, "command_submit", fake_command_submit)
+    monkeypatch.setattr(cli, "run_checked_live", fake_oj)
     monkeypatch.setattr(cli, "fetch_submission_status", lambda url: next(status_responses))
     monkeypatch.setattr(cli.time, "sleep", lambda interval: None)
 
@@ -2416,7 +2626,7 @@ def test_ai_solve_retries_after_submission_verdict_failure(
             [
                 "ai",
                 "solve",
-                "--allow-ai",
+                "--practice", "--allow-ai",
                 "--confirm-execute",
                 "ALLOW-AI-CODEGEN",
                 "--test",
@@ -2434,3 +2644,4 @@ def test_ai_solve_retries_after_submission_verdict_failure(
     assert submit_calls["count"] == 2
     assert len(prompts) == 2
     assert "Final verdict: WA" in prompts[1]
+    assert submissions.load_latest_submission_state(task_dir)["submission_id"] == "2"

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ast
+import http.client
 import json
 import os
 import re
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -22,6 +24,7 @@ DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OMLX_BASE_URL = "http://localhost:8000/v1"
+AI_PROVIDERS = ("omlx", "ollama", "openai")
 
 SYSTEM_PROMPT = """\
 You are writing a complete Python 3 solution for a competitive programming problem.
@@ -94,7 +97,7 @@ _AI_TEST_DIRECTIVE_SEPARATOR = "#--------------------------------------------"
 
 @dataclass(frozen=True)
 class ProviderDefaults:
-    base_url: str | None = None
+    base_url: str | None = field(default=None, repr=False)
     model: str | None = None
     api_key: str | None = field(default=None, repr=False)
     api_key_env: str | None = None
@@ -320,25 +323,30 @@ def build_submission_confirmation_message(*, contest_id: str, task_name: str, po
     return "\n".join(lines)
 
 
-def resolve_provider_and_model(config: AIConfig, *, provider: str | None, model: str | None) -> tuple[str, str]:
+def resolve_provider(config: AIConfig, provider: str | None) -> str:
     resolved_provider = (provider or config.default_provider or "openai").strip().lower()
-    if resolved_provider not in {"openai", "ollama", "omlx"}:
+    if resolved_provider not in AI_PROVIDERS:
         raise SystemExit(f"unsupported AI provider: {resolved_provider}")
+    return resolved_provider
+
+
+def resolve_provider_and_model(config: AIConfig, *, provider: str | None, model: str | None) -> tuple[str, str]:
+    resolved_provider = resolve_provider(config, provider)
 
     if model is not None:
         return resolved_provider, model
-
-    if config.default_model is not None:
-        return resolved_provider, config.default_model
 
     provider_defaults = getattr(config, resolved_provider)
     if provider_defaults.model is not None:
         return resolved_provider, provider_defaults.model
 
+    if config.default_model is not None and (config.default_provider is None or resolved_provider == resolve_provider(config, None)):
+        return resolved_provider, config.default_model
+
     if resolved_provider == "openai":
         return resolved_provider, DEFAULT_OPENAI_MODEL
 
-    raise SystemExit(f"model is required for {resolved_provider}; pass --model or set ai.default_model / ai.{resolved_provider}.model")
+    raise SystemExit(f"model is required for {resolved_provider}; pass --model or set ai.{resolved_provider}.model")
 
 
 def read_problem_statement(task_dir: Path) -> str:
@@ -658,26 +666,81 @@ def validate_generated_code(source: str) -> list[str]:
     return issues
 
 
+def _provider_connection(config: AIConfig, provider: str) -> tuple[str, dict[str, str]]:
+    settings = getattr(config, provider)
+    default_urls = {"omlx": DEFAULT_OMLX_BASE_URL, "ollama": DEFAULT_OLLAMA_BASE_URL, "openai": DEFAULT_OPENAI_BASE_URL}
+    base_url = (settings.base_url or default_urls[provider]).rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.query or parsed.fragment):
+            raise ValueError
+        # Accessing port validates both its syntax and range.
+        _ = parsed.port
+    except ValueError:
+        raise SystemExit(f"Invalid {provider} base_url. Use an HTTP(S) endpoint without credentials, query or fragment.") from None
+    key_env = settings.api_key_env
+    if provider == "openai":
+        key_env = key_env or "OPENAI_API_KEY"
+    key = settings.api_key if provider == "omlx" else None
+    if not key and key_env:
+        key = os.environ.get(key_env)
+    if not key and provider == "openai":
+        raise SystemExit(f"{key_env} is not set")
+    return base_url, {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _provider_request(url: str, headers: dict[str, str], payload: dict | None = None) -> urllib.request.Request:
+    body = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(url, data=body)
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
+    # urllib copies ordinary headers to redirected requests, including cross-host redirects.
+    for name, value in headers.items():
+        request.add_unredirected_header(name, value)
+    return request
+
+
+def list_provider_models(config: AIConfig, provider: str) -> list[str]:
+    provider = resolve_provider(config, provider)
+    base_url, headers = _provider_connection(config, provider)
+    endpoint, collection, field = ("/api/tags", "models", "name") if provider == "ollama" else ("/models", "data", "id")
+    request = _provider_request(base_url + endpoint, headers)
+    try:
+        with urllib.request.urlopen(request, timeout=min(config.request_timeout, 10)) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise SystemExit(f"Unable to list {provider} models (HTTP {exc.code})") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise SystemExit(f"Unable to list {provider} models. Check the server URL and connection.") from None
+    if not isinstance(data, dict) or not isinstance(data.get(collection), list):
+        raise SystemExit(f"Invalid model list from {provider}")
+    models = {
+        item[field] for item in data[collection]
+        if isinstance(item, dict) and isinstance(item.get(field), str) and item[field].strip()
+    }
+    if not models:
+        raise SystemExit(f"No models found for {provider}")
+    return sorted(models)
+
+
 def _http_post_json(url: str, *, headers: dict[str, str], payload: dict, timeout: float) -> dict:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
-        method="POST",
-    )
+    request = _provider_request(url, headers, payload)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read()
+        result = json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"AI provider request failed: {exc.code} {exc.reason}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise SystemExit(f"AI provider request failed: {exc.reason}") from exc
-    except TimeoutError as exc:
-        raise SystemExit(
-            "AI provider request timed out; for Ollama models with reasoning support, set [ai.ollama] think = false or increase ai.request_timeout"
-        ) from exc
-    return json.loads(body.decode("utf-8"))
+        exc.close()
+        raise SystemExit(f"AI provider request failed (HTTP {exc.code})") from None
+    except TimeoutError:
+        raise SystemExit("AI provider request timed out. Try increasing ai.request_timeout.") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise SystemExit("AI provider request failed. Check the endpoint, connection and response format.") from None
+    if not isinstance(result, dict):
+        raise SystemExit("Invalid AI provider response")
+    return result
 
 
 def _extract_openai_output_text(data: dict) -> str:
@@ -701,12 +764,7 @@ def _extract_openai_output_text(data: dict) -> str:
 
 
 def _http_post_ollama_stream(url: str, *, headers: dict[str, str], payload: dict, timeout: float) -> AIResponse:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
-        method="POST",
-    )
+    request = _provider_request(url, headers, payload)
     parts: list[str] = []
     deadline = time.monotonic() + timeout
     try:
@@ -725,18 +783,20 @@ def _http_post_ollama_stream(url: str, *, headers: dict[str, str], payload: dict
                 if not line:
                     break
                 chunk = json.loads(line.decode("utf-8"))
+                if not isinstance(chunk, dict):
+                    raise SystemExit("Invalid Ollama response")
                 text = chunk.get("response")
                 if isinstance(text, str):
                     parts.append(text)
                 if chunk.get("done") is True:
                     return AIResponse(text="".join(parts), timed_out=False)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"AI provider request failed: {exc.code} {exc.reason}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise SystemExit(f"AI provider request failed: {exc.reason}") from exc
+        exc.close()
+        raise SystemExit(f"AI provider request failed (HTTP {exc.code})") from None
     except TimeoutError:
         return AIResponse(text="".join(parts), timed_out=True)
+    except (OSError, ValueError, http.client.HTTPException):
+        raise SystemExit("AI provider request failed. Check the endpoint, connection and response format.") from None
     return AIResponse(text="".join(parts), timed_out=False)
 
 
@@ -757,15 +817,10 @@ def generate_solution(
 
 
 def generate_solution_openai(*, model: str, prompt: str, config: AIConfig) -> AIResponse:
-    api_key_env = config.openai.api_key_env or "OPENAI_API_KEY"
-    api_key = os.environ.get(api_key_env)
-    if not api_key:
-        raise SystemExit(f"{api_key_env} is not set")
-
-    base_url = (config.openai.base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    base_url, headers = _provider_connection(config, "openai")
     data = _http_post_json(
         f"{base_url}/responses",
-        headers={"Authorization": f"Bearer {api_key}"},
+        headers=headers,
         payload={
             "model": model,
             "instructions": SYSTEM_PROMPT,
@@ -778,13 +833,7 @@ def generate_solution_openai(*, model: str, prompt: str, config: AIConfig) -> AI
 
 
 def generate_solution_ollama(*, model: str, prompt: str, config: AIConfig) -> AIResponse:
-    base_url = (config.ollama.base_url or DEFAULT_OLLAMA_BASE_URL).rstrip("/")
-    headers: dict[str, str] = {}
-    api_key_env = config.ollama.api_key_env
-    if api_key_env:
-        api_key = os.environ.get(api_key_env)
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+    base_url, headers = _provider_connection(config, "ollama")
 
     response = _http_post_ollama_stream(
         f"{base_url}/api/generate",
@@ -804,13 +853,7 @@ def generate_solution_ollama(*, model: str, prompt: str, config: AIConfig) -> AI
 
 
 def generate_solution_omlx(*, model: str, prompt: str, config: AIConfig) -> AIResponse:
-    base_url = (config.omlx.base_url or DEFAULT_OMLX_BASE_URL).rstrip("/")
-    headers: dict[str, str] = {}
-    api_key = config.omlx.api_key
-    if not api_key and config.omlx.api_key_env:
-        api_key = os.environ.get(config.omlx.api_key_env)
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    base_url, headers = _provider_connection(config, "omlx")
     data = _http_post_json(
         f"{base_url}/chat/completions",
         headers=headers,

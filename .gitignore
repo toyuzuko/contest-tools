@@ -2,4 +2,22 @@
 __pycache__/
 *.pyc
 *.egg-info/
-**/.ct-ahc/
+.pytest_cache/
+.DS_Store
+dist/
+build/
+
+# Workspace configuration and credentials
+contest-tools.toml
+.env
+.env.*
+!.env.example
+cookie.jar
+*.pem
+*.key
+
+# Local contest records and code snapshots
+.ct-ahc/
+.ct-local/
+.ct-submit/
+.ct-main/

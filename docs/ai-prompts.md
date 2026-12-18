@@ -136,7 +136,7 @@ UTF-8のMarkdownファイルで設定します。通常は既存のテスト形�
 ```sh
 mkdir -p .ct-ai
 printf '%s\n' '優先度付きキューを使い、各要素が高々1回だけ削除される実装にしてください。' > .ct-ai/append.md
-uv run ct ai prompt
+ct ai prompt
 ```
 
 一時的に止める場合は、そのMarkdownを別名に変更します。これらのファイルのGit追跡方針は自動変更しません。
@@ -146,8 +146,8 @@ uv run ct ai prompt
 環境変数でUTF-8ファイルを指定できます。既存ファイルや設定を変更しません。
 
 ```sh
-CT_AI_PROMPT_APPEND_FILE=/tmp/hint.md uv run ct ai prompt
-CT_AI_PROMPT_APPEND_FILE=/tmp/hint.md uv run ct ai solve --allow-ai --confirm-execute ALLOW-AI-CODEGEN --test --no-submit --no-copy
+CT_AI_PROMPT_APPEND_FILE=/tmp/hint.md ct ai prompt
+CT_AI_PROMPT_APPEND_FILE=/tmp/hint.md ct ai solve --practice --allow-ai --test --no-submit --no-copy
 ```
 
 `CT_AI_PROMPT_FILE` は最優先の冒頭指示の置換、`CT_AI_PROMPT_APPEND_FILE` は最後の追記です。両方同時に指定できます。相対パスはコマンド実行時のカレントディレクトリから解決します。明示したファイルが存在しない場合はエラーにします。
@@ -157,8 +157,8 @@ CT_AI_PROMPT_APPEND_FILE=/tmp/hint.md uv run ct ai solve --allow-ai --confirm-ex
 ### 送信内容の確認
 
 ```sh
-uv run ct ai prompt --task-dir contests/abc451/C
-uv run ct ai prompt --task-dir contests/abc451/C > /tmp/resolved-prompt.md
+ct ai prompt --task-dir contests/abc451/C
+ct ai prompt --task-dir contests/abc451/C > /tmp/resolved-prompt.md
 ```
 
 初回送信のsystem・user promptを表示します。APIキーは不要で、API通信・コード生成・提出は行いません。再試行時に追加される失敗情報や補助ジャッジのプロンプトは表示対象外です。

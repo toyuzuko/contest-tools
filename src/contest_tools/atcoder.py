@@ -175,6 +175,15 @@ def fetch_contest_metadata(contest_id: str, *, cookie_path: Path | None = None) 
         "url": f"https://atcoder.jp/contests/{contest_id}",
     }
 
+    times = BeautifulSoup(body, "html.parser").select(".contest-duration time")
+    if len(times) == 2:
+        contest["start_time"], contest["end_time"] = [node.get_text(strip=True) for node in times]
+    else:
+        for key in ("start", "end"):
+            match = re.search(rf"""{key}Time\s*=\s*moment\(["']([^"']+)""", body)
+            if match:
+                contest[f"{key}_time"] = match[1]
+
     tasks: list[dict] = []
     for href, texts in parser.task_anchor_texts:
         if len(texts) < 2:

@@ -50,6 +50,11 @@ def save_latest_submission_state(task_dir: Path, state: dict[str, object]) -> Pa
     directory.mkdir(exist_ok=True)
     path = latest_submission_state_path(task_dir)
     path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    number = state.get("number")
+    if isinstance(number, int):
+        record = task_dir / f".ct-local/history/{number:06}/state.json"
+        if record.is_file() and json.loads(record.read_text()).get("submission_url") == state.get("submission_url"):
+            record.write_text(path.read_text(), encoding="utf-8")
     return path
 
 

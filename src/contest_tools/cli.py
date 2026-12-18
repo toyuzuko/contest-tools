@@ -15,10 +15,14 @@ import time
 import webbrowser
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from functools import partial
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from contest_tools import bench, cases, practice, records, safety
 from contest_tools.ai import (
+    AI_PROVIDERS,
     AITestDirective,
     EXECUTION_CONFIRMATION,
     SUBMISSION_CONFIRMATION,
@@ -33,10 +37,12 @@ from contest_tools.ai import (
     extract_code,
     extract_ai_test_directive,
     generate_solution,
+    list_provider_models,
     load_ai_config,
     load_ai_policy,
     require_ai_execution_flag,
     require_exact_confirmation,
+    resolve_provider,
     resolve_provider_and_model,
     validate_auxiliary_code,
     validate_generated_code,
@@ -51,6 +57,7 @@ from contest_tools.main_versions import (
     save_main_version,
 )
 from contest_tools.network import MAX_RATE_LIMIT_RETRIES, download_slot, wait_for_rate_limit
+from contest_tools.shell import run_shell
 from contest_tools.submissions import (
     build_submission_state,
     extract_submission_url,
@@ -62,30 +69,32 @@ from contest_tools.submissions import (
 )
 from contest_tools.templates import (
     OpenLayout,
+    SubmitDefaults,
+    load_contests_dir,
     load_open_layout_config,
-    load_open_layouts,
     load_submit_defaults,
     load_switch_layout_config,
-    load_switch_layouts,
     load_template_bundle,
 )
 from contest_tools.workspace import (
     build_project_metadata,
     build_task_entry,
+    contest_path,
     discover_task_mapping,
-    find_contest_dir,
     find_task_dir,
     find_workspace_root,
     load_metadata,
     normalize_label,
+    parse_task_labels,
     require_contest_dir,
     require_task_dir,
-    parse_task_labels,
     require_workspace_root,
+    resolve_open_task_dir,
     resolve_task_url,
     upsert_project_metadata,
     write_json,
 )
+
 
 def write_file(path: Path, content: str, *, executable: bool = False, overwrite: bool = False) -> None:
     if path.exists() and not overwrite:
@@ -96,7 +105,7 @@ def write_file(path: Path, content: str, *, executable: bool = False, overwrite:
 
 
 def run_checked(cmd: list[str], *, cwd: Path | None = None) -> None:
-    print("Running:", " ".join(cmd))
+    # Configured layouts can contain expanded environment variables.
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
@@ -183,25 +192,17 @@ def has_cplib_imports(path: Path) -> bool:
 def locate_cplib_expander(start: Path) -> Path | None:
     env = os.environ.get("CPLIB_EXPANDER")
     if env:
-        path = Path(env).expanduser()
-        if path.is_file():
-            return path
+        path = Path(env).expanduser().resolve()
+        return path if path.is_file() and os.access(path, os.X_OK) else None
 
-    candidates: list[Path] = []
-    for base in [start.resolve(), *start.resolve().parents]:
-        candidates.append(base / "cplib" / "expander" / "cplib-expander.sh")
-        candidates.append(base.parent / "cplib" / "expander" / "cplib-expander.sh")
+    start = start.resolve()
     repo_root = Path(__file__).resolve().parents[2]
-    candidates.append(repo_root.parent / "cplib" / "expander" / "cplib-expander.sh")
-
-    seen: set[Path] = set()
-    for candidate in candidates:
-        candidate = candidate.resolve()
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        if candidate.is_file():
-            return candidate
+    for base in dict.fromkeys([start, *start.parents, repo_root.parent]):
+        root = base / "cplib"
+        for relative_path in ("expander.sh", "expander/cplib-expander.sh"):
+            candidate = root / relative_path
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate.resolve()
     return None
 
 
@@ -222,46 +223,6 @@ def run_optional_launcher(args: list[str], *, tool_name: str) -> None:
     if executable is None:
         raise SystemExit(f"{tool_name} launcher not found: {args[0]}")
     run_checked([executable, *args[1:]])
-
-
-def _split_open_target(target: str) -> tuple[str | None, str]:
-    contest_id, separator, label = target.rpartition("/")
-    if not separator:
-        return None, target
-    if not contest_id or not label:
-        raise SystemExit(f"invalid open target: {target}")
-    return contest_id, label
-
-
-def _resolve_open_contest_dir(start: Path, contest_dir_arg: str | None, inline_contest_id: str | None) -> Path:
-    if contest_dir_arg is not None:
-        return require_contest_dir(start, contest_dir_arg)
-    if inline_contest_id is None:
-        return require_contest_dir(start, None)
-
-    workspace_root = require_workspace_root(start, None)
-    contest_dir = workspace_root / "contests" / inline_contest_id
-    if not contest_dir.is_dir():
-        raise SystemExit(f"contest directory not found: {contest_dir}")
-    return contest_dir
-
-
-def _resolve_open_task_dir(start: Path, contest_dir_arg: str | None, label: str | None) -> tuple[Path, Path]:
-    if label is None:
-        task_dir = find_task_dir(start)
-        if task_dir is None:
-            raise SystemExit("label is required unless `ct open` is run inside a task directory")
-        return task_dir.parent, task_dir
-
-    inline_contest_dir_arg, label = _split_open_target(label)
-    if contest_dir_arg is not None and inline_contest_dir_arg is not None:
-        raise SystemExit("cannot combine --contest-dir with contest/label open target")
-
-    contest_dir = _resolve_open_contest_dir(start, contest_dir_arg, inline_contest_dir_arg)
-    mapping = discover_task_mapping(contest_dir)
-    normalized = normalize_label(label)
-    relative = mapping.get(normalized, normalized)
-    return contest_dir, contest_dir / relative
 
 
 def _build_open_layout_context(contest_dir: Path, task_dir: Path, target: Path) -> dict[str, str]:
@@ -354,22 +315,33 @@ def write_problem_statements(task_dir: Path, task_url: str) -> None:
     write_file(task_dir / "problem.en.md", statements["en"], overwrite=True)
 
 
-def clear_sample_files(task_dir: Path) -> None:
-    test_dir = task_dir / "test"
-    if not test_dir.is_dir():
-        return
-    for path in test_dir.glob("sample-*.*"):
-        if path.is_file():
-            path.unlink()
+def _sample_files(directory: Path) -> set[Path]:
+    return {
+        path for path in directory.glob("sample-*")
+        if path.is_file() and re.fullmatch(r"sample-[0-9]+\.(in|out)", path.name)
+    }
 
 
 def download_task_samples(url: str, task_dir: Path) -> None:
-    clear_sample_files(task_dir)
+    test_dir = task_dir / "test"
+    test_dir.mkdir(exist_ok=True)
     retry = 0
     while True:
         try:
-            with download_slot(url):
-                run_oj_command(["download", url, "-d", "test"], cwd=task_dir)
+            with TemporaryDirectory(dir=task_dir, prefix=".ct-samples-") as temp:
+                staging = Path(temp)
+                with download_slot(url):
+                    run_oj_command(["download", url, "-d", str(staging), "-f", "sample-%i.%e"], cwd=task_dir)
+                samples = _sample_files(staging)
+                if not any(path.suffix == ".in" for path in samples):
+                    raise SystemExit(f"oj produced no sample inputs for {url}")
+                stale = _sample_files(test_dir)
+                for path in samples:
+                    target = test_dir / path.name
+                    path.replace(target)
+                    stale.discard(target)
+                for path in stale:
+                    path.unlink()
             return
         except subprocess.CalledProcessError as exc:
             if _is_rate_limit_download_error(exc):
@@ -378,7 +350,9 @@ def download_task_samples(url: str, task_dir: Path) -> None:
                 wait_for_rate_limit(url, retry)
                 retry += 1
             elif _is_no_sample_download_error(exc):
-                print(f"No sample cases found for {url}; leaving {task_dir / 'test'} empty")
+                for path in _sample_files(test_dir):
+                    path.unlink()
+                print(f"No sample cases found for {url}")
                 return
             else:
                 raise
@@ -395,7 +369,7 @@ def _build_ai_batch_task_dirs(contest_dir: Path) -> list[Path]:
             if not isinstance(path, str) or not path:
                 continue
             task_dir = (contest_dir / path).resolve()
-            if task_dir in seen or not task_dir.is_dir():
+            if task_dir.parent != contest_dir or task_dir in seen or not task_dir.is_dir():
                 continue
             seen.add(task_dir)
             task_dirs.append(task_dir)
@@ -405,13 +379,14 @@ def _build_ai_batch_task_dirs(contest_dir: Path) -> list[Path]:
     task_dirs: list[Path] = []
     for _label, path in sorted(discover_task_mapping(contest_dir).items()):
         task_dir = (contest_dir / path).resolve()
-        if task_dir.is_dir():
+        if task_dir.parent == contest_dir and task_dir.is_dir():
             task_dirs.append(task_dir)
     return task_dirs
 
 
 def _run_ai_batch_for_tasks(
     *,
+    mode: str,
     contest_id: str,
     task_dirs: list[Path],
     test: bool,
@@ -451,6 +426,7 @@ def _run_ai_batch_for_tasks(
             result = _run_ai_batch_task(
                 index=index,
                 task_dir=task_dir,
+                mode=mode,
                 mode_label="/".join(mode_parts),
                 provider=provider,
                 model=model,
@@ -491,6 +467,7 @@ def _run_ai_batch_for_tasks(
                         _run_ai_batch_task,
                         index=index,
                         task_dir=task_dir,
+                        mode=mode,
                         mode_label="/".join(mode_parts),
                         provider=provider,
                         model=model,
@@ -623,6 +600,7 @@ def _resolve_ai_batch_parallelism(parallel: int, *, task_count: int) -> int:
 
 def _build_ai_batch_args(
     *,
+    mode: str,
     task_dir: Path,
     provider: str | None,
     model: str | None,
@@ -653,6 +631,7 @@ def _build_ai_batch_args(
         provider=provider,
         model=model,
         output=output,
+        mode=mode,
         allow_ai=True,
         confirm_execute=EXECUTION_CONFIRMATION,
         test=test,
@@ -685,6 +664,7 @@ def _run_ai_batch_task(
     *,
     index: int,
     task_dir: Path,
+    mode: str,
     mode_label: str,
     provider: str | None,
     model: str | None,
@@ -729,6 +709,7 @@ def _run_ai_batch_task(
                 print()
                 print(f"=== AI Batch Start: {task_dir.name} ({mode_label}) ===")
                 ai_args = _build_ai_batch_args(
+                    mode=mode,
                     task_dir=task_dir,
                     provider=provider,
                     model=model,
@@ -806,6 +787,7 @@ def command_new(args: argparse.Namespace) -> int:
     workspace_root = require_workspace_root(Path.cwd(), args.workspace)
     templates = load_template_bundle(workspace_root)
     contest_id = args.contest_id
+    contest_dir = contest_path(workspace_root, contest_id, for_new=True)
     failed_tasks: list[tuple[str, str]] = []
     result = 0
     if args.ai_solve_all:
@@ -820,11 +802,12 @@ def command_new(args: argparse.Namespace) -> int:
             raise SystemExit("`ct new --ai-solve-all --retry-on-verdict` requires --submit")
         if args.submit and args.ai_submission != "allowed":
             raise SystemExit("`ct new --ai-solve-all --submit` requires --ai-submission allowed")
+        if safety.mode_for(args, contest_dir) == "contest":
+            raise SystemExit("AI OFF: choose a verified mode before --ai-solve-all")
 
     contest, fetched_tasks = fetch_contest_metadata(contest_id)
     fetched_by_label = {normalize_label(task["label"]): task for task in fetched_tasks}
     labels = parse_task_labels(args.tasks, contest_id) if args.tasks is not None else [task["label"] for task in fetched_tasks]
-    contest_dir = workspace_root / "contests" / contest_id
     contest_dir.mkdir(parents=True, exist_ok=True)
     task_entries: list[dict] = []
     created_tasks: list[tuple[Path, str]] = []
@@ -832,6 +815,8 @@ def command_new(args: argparse.Namespace) -> int:
     for label in labels:
         normalized = normalize_label(label)
         task_dir = contest_dir / label
+        if task_dir.resolve().parent != contest_dir.resolve() or task_dir.is_symlink():
+            raise SystemExit(f"invalid task directory: {label}")
         ensure_task_scaffold(task_dir, main_template=templates.read("main"))
         if args.random_test_templates:
             ensure_random_test_templates(task_dir, workspace_root=workspace_root)
@@ -849,15 +834,23 @@ def command_new(args: argparse.Namespace) -> int:
         created_tasks.append((task_dir, task_entries[-1]["url"]))
 
     metadata_path = contest_dir / "contest.cp.json"
-    ai_policy = None
-    if args.ai_submission is not None or args.ai_notes is not None:
-        submission = args.ai_submission or "unknown"
-        ai_policy = {"submission": submission}
+    old = safety.read_state(metadata_path)
+    ai_policy = old.get("ai_policy")
+    if args.ai_submission is not None or args.ai_notes is not None or args.ai_execution is not None:
+        ai_policy = dict(ai_policy or {})
+        ai_policy["submission"] = args.ai_submission or ai_policy.get("submission", "unknown")
+        if args.ai_execution is not None:
+            ai_policy["execution"] = args.ai_execution
         if args.ai_notes is not None:
             ai_policy["notes"] = args.ai_notes
 
     metadata = build_project_metadata(contest, task_entries, ai_policy=ai_policy)
+    if not contest_dir.is_relative_to(workspace_root):
+        metadata["workspace_root"] = os.path.relpath(workspace_root, contest_dir)
     write_json(metadata_path, metadata)
+    if args.ai_solve_all:
+        mode = safety.mode_for(args, contest_dir)
+        safety.require_ai(contest_dir, mode)
 
     if args.statements:
         for task_dir, task_url in created_tasks:
@@ -895,6 +888,7 @@ def command_new(args: argparse.Namespace) -> int:
                 option_name="--ai-confirm-submit-all",
             )
         result, failed_tasks = _run_ai_batch_for_tasks(
+            mode=mode,
             contest_id=contest_id,
             task_dirs=[task_dir for task_dir, _task_url in created_tasks],
             test=args.test,
@@ -902,8 +896,8 @@ def command_new(args: argparse.Namespace) -> int:
             watch=args.watch,
             retry_on_verdict=args.retry_on_verdict,
             watch_interval=args.watch_interval,
-            provider=None,
-            model=None,
+            provider=args.provider,
+            model=args.model,
             output=None,
             allow_ai_submit=args.submit,
             error=None,
@@ -1017,8 +1011,14 @@ def command_random_test(args: argparse.Namespace) -> int:
     if args.naive_script:
         overrides["naive_script"] = True
 
+    previous = cases.log_files(tester_path.parent)
+    if (tester_path.parent / "main.py").exists():
+        safety.guard_script(args, tester_path.parent, tester_path.parent / "main.py")
     if not overrides:
-        run_checked([sys.executable, tester_path.name], cwd=tester_path.parent)
+        try:
+            run_checked([sys.executable, tester_path.name], cwd=tester_path.parent)
+        finally:
+            cases.collect(tester_path.parent, previous, cases.configured_seed(tester_path))
         return 0
 
     from cplib.tools.tester import run_tester
@@ -1028,10 +1028,10 @@ def command_random_test(args: argparse.Namespace) -> int:
     prev_cwd = Path.cwd()
     try:
         os.chdir(tester_path.parent)
-        run_tester(**config)
+        return 0 if run_tester(**config) else 1
     finally:
         os.chdir(prev_cwd)
-    return 0
+        cases.collect(tester_path.parent, previous, config.get("random_seed", 0))
 
 
 def command_random(args: argparse.Namespace) -> int:
@@ -1041,14 +1041,20 @@ def command_random(args: argparse.Namespace) -> int:
         return command_random_init(args)
     if args.action == "test":
         return command_random_test(args)
-    raise SystemExit(f"unknown random action: {args.action}")
+    return cases.failure(args)
 
 
 def command_doctor(_: argparse.Namespace) -> int:
     checks: list[tuple[str, bool, str]] = []
 
     workspace_root = find_workspace_root(Path.cwd())
-    checks.append(("workspace", workspace_root is not None, "found contests/ workspace root" if workspace_root else "failed to locate workspace root"))
+    if workspace_root is None:
+        checks.append(("workspace", False, "failed to locate workspace root"))
+    else:
+        try:
+            checks.append(("workspace", True, f"{workspace_root} (contests: {load_contests_dir(workspace_root)})"))
+        except SystemExit as exc:
+            checks.append(("workspace", False, str(exc)))
 
     try:
         import cplib  # noqa: F401
@@ -1065,7 +1071,7 @@ def command_doctor(_: argparse.Namespace) -> int:
         checks.append(("oj", False, f"import failed: {exc}"))
 
     expander = locate_cplib_expander(Path.cwd())
-    checks.append(("cplib-expander", expander is not None, str(expander) if expander is not None else "not found"))
+    checks.append(("cplib-expander", expander is not None, str(expander) if expander is not None else "not found or not executable"))
 
     pbcopy = shutil.which("pbcopy")
     checks.append(("pbcopy", pbcopy is not None, pbcopy or "not available"))
@@ -1081,7 +1087,7 @@ def command_doctor(_: argparse.Namespace) -> int:
             checks.append(("templates", False, str(exc)))
 
     for name, ok, detail in checks:
-        status = "OK" if ok else "NG"
+        status = "OK" if ok else ("SKIP" if name == "pbcopy" else "NG")
         print(f"[{status}] {name}: {detail}")
 
     critical_failures = [ok for name, ok, _detail in checks if name != "pbcopy"]
@@ -1134,8 +1140,18 @@ def command_auth_import_cookie(args: argparse.Namespace) -> int:
     return 0
 
 
+def _launch_layout(layout: OpenLayout, contest_dir: Path, task_dir: Path, target: Path, args: argparse.Namespace) -> None:
+    context = _build_open_layout_context(contest_dir, task_dir, target)
+    command = safety.editor_command(_format_open_layout_command(layout, context), contest_dir, args)
+    try:
+        run_checked(command, cwd=task_dir)
+    except (OSError, ValueError):
+        # Even the executable path may come from an environment variable.
+        raise SystemExit("Could not launch editor. Check the layout and executable path.") from None
+
+
 def command_open(args: argparse.Namespace) -> int:
-    contest_dir, task_dir = _resolve_open_task_dir(Path.cwd(), args.contest_dir, args.label)
+    contest_dir, task_dir = resolve_open_task_dir(Path.cwd(), args.contest_dir, args.label)
     target = task_dir
     if args.file is not None:
         target = target / args.file
@@ -1145,7 +1161,9 @@ def command_open(args: argparse.Namespace) -> int:
     layout = None
     workspace_root = require_workspace_root(task_dir, None)
     open_layout_config = load_open_layout_config(workspace_root)
-    layout_name = args.layout or open_layout_config.default_layout
+    layout_name = args.layout
+    if layout_name is None and not (args.code or args.open_target or args.reveal):
+        layout_name = open_layout_config.default_layout
     if layout_name is not None:
         layout = open_layout_config.layouts.get(layout_name)
         if layout is None:
@@ -1159,24 +1177,27 @@ def command_open(args: argparse.Namespace) -> int:
         print(target)
 
     if layout is not None:
-        context = _build_open_layout_context(contest_dir, task_dir, target)
-        run_checked(_format_open_layout_command(layout, context), cwd=task_dir)
+        _launch_layout(layout, contest_dir, task_dir, target, args)
         return 0
 
     if args.reveal:
-        run_optional_launcher(["open", "-R", str(target)], tool_name="Finder reveal")
+        if sys.platform == "darwin":
+            run_optional_launcher(["open", "-R", str(target)], tool_name="Finder reveal")
+        else:
+            run_optional_launcher(["xdg-open", str(target.parent)], tool_name="xdg-open")
 
     if args.open_target:
-        run_optional_launcher(["open", str(target)], tool_name="open")
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        run_optional_launcher([opener, str(target)], tool_name=opener)
 
     if args.code:
-        run_optional_launcher(["code", str(target)], tool_name="VS Code")
+        run_optional_launcher(safety.editor_command(["code", str(target)], contest_dir, args), tool_name="VS Code")
 
     return 0
 
 
 def command_switch(args: argparse.Namespace) -> int:
-    contest_dir, task_dir = _resolve_open_task_dir(Path.cwd(), args.contest_dir, args.label)
+    contest_dir, task_dir = resolve_open_task_dir(Path.cwd(), args.contest_dir, args.label)
     workspace_root = require_workspace_root(task_dir, None)
     switch_layout_config = load_switch_layout_config(workspace_root)
     layout_name = args.layout or switch_layout_config.default_layout
@@ -1186,8 +1207,7 @@ def command_switch(args: argparse.Namespace) -> int:
     if layout is None:
         raise SystemExit(f"switch layout not found: {layout_name}")
 
-    command = _format_open_layout_command(layout, _build_open_layout_context(contest_dir, task_dir, task_dir))
-    run_checked(command, cwd=task_dir)
+    _launch_layout(layout, contest_dir, task_dir, task_dir, args)
     return 0
 
 
@@ -1323,23 +1343,64 @@ def command_expand(args: argparse.Namespace) -> int:
     if has_cplib_imports(script_path):
         expander = locate_cplib_expander(script_path.parent)
         if expander is None:
-            raise SystemExit("failed to locate cplib-expander.sh; set CPLIB_EXPANDER or place ../cplib next to the workspace")
-        run_checked([str(expander), str(script_path), str(output_path)], cwd=script_path.parent)
+            raise SystemExit("failed to locate an executable cplib expander.sh; check CPLIB_EXPANDER or place ../cplib next to the workspace")
+        flags = []
+        if args.include_original:
+            flags.append("--include-original")
+        if args.strip_comments:
+            flags.append("--strip-comments")
+        run_checked([str(expander), *flags, str(script_path), str(output_path)], cwd=script_path.parent)
     else:
         shutil.copyfile(script_path, output_path)
         print(f"Copied {script_path.name} to {output_path.name} (no cplib imports found)")
 
+    if output_path.is_file() and safety.generated(script_path.parent, script_path):
+        data = output_path.read_bytes()
+        if safety.MARKER not in data:
+            output_path.write_bytes(safety.MARKER + b"\n" + data)
+        safety.remember_generated(output_path.parent, output_path)
     if args.copy:
+        safety.guard_script(args, script_path.parent, script_path)
         copy_to_clipboard(output_path)
     return 0
 
 
-def build_submit_args_from_test(args: argparse.Namespace, *, task_dir: Path, script_name: str) -> argparse.Namespace:
+def _expand_for_run(args: argparse.Namespace, script_path: Path, output_path: Path) -> Path:
+    expand_args = argparse.Namespace(
+        script=str(script_path),
+        output=str(output_path),
+        copy=False,
+        include_original=args.include_original,
+        strip_comments=args.strip_comments,
+    )
+    command_expand(expand_args)
+    return output_path
+
+
+def _prepare_test_script(args: argparse.Namespace, script_path: Path) -> Path:
+    if args.no_expand:
+        if args.include_original or args.strip_comments:
+            raise SystemExit("--no-expand cannot be combined with --include-original or --strip-comments")
+        if args.submit and has_cplib_imports(script_path):
+            raise SystemExit("--no-expand cannot be combined with --submit for a script that imports cplib")
+        return script_path
+    if not has_cplib_imports(script_path):
+        return script_path
+    return _expand_for_run(args, script_path, script_path.with_name(args.output))
+
+
+def build_submit_args_from_test(
+    args: argparse.Namespace, *, task_dir: Path, script_path: Path, expand_output: str
+) -> argparse.Namespace:
     return argparse.Namespace(
-        script=script_name,
+        mode=safety.mode_for(args, task_dir.parent),
+        original=getattr(args, "original", script_path),
+        script=script_path.name if script_path.parent == task_dir else str(script_path),
         task_dir=str(task_dir),
         url=args.submit_url,
-        output=args.output,
+        output=expand_output,
+        include_original=False,
+        strip_comments=False,
         language=args.submit_language,
         python_version=args.submit_python_version,
         python_interpreter=args.submit_python_interpreter,
@@ -1353,9 +1414,7 @@ def build_submit_args_from_test(args: argparse.Namespace, *, task_dir: Path, scr
     )
 
 
-def resolve_submit_settings(task_dir: Path, args: argparse.Namespace) -> dict[str, object]:
-    workspace_root = require_workspace_root(task_dir, None)
-    defaults = load_submit_defaults(workspace_root)
+def resolve_submit_settings(defaults: SubmitDefaults, args: argparse.Namespace) -> dict[str, object]:
     return {
         "language": args.language if args.language is not None else defaults.language,
         "python_version": args.python_version if args.python_version is not None else (defaults.python_version or "auto"),
@@ -1383,18 +1442,6 @@ class _AHCTestCaseResult:
     html_path: str | None
     web_visualizer_output_path: str | None
     metrics: dict[str, str]
-
-
-def _resolve_ahc_task_dir(*, start: Path, script_path: Path, explicit: str | None, command_label: str) -> Path:
-    if explicit is not None:
-        return require_task_dir(start, explicit)
-
-    task_dir = find_task_dir(script_path.parent)
-    if task_dir is None:
-        task_dir = find_task_dir(start)
-    if task_dir is None:
-        raise SystemExit(f"`{command_label}` requires a task directory under contests/<contest>/<task>/ or --task-dir")
-    return task_dir
 
 
 def _resolve_ahc_tools_dir(task_dir: Path, raw: str) -> Path:
@@ -1947,42 +1994,60 @@ def command_ahc_run(args: argparse.Namespace) -> int:
     if args.watch and not args.submit:
         raise SystemExit(f"`{command_label} --watch` requires --submit")
 
-    script_path = Path(args.script).resolve()
+    start = Path.cwd()
+    if args.task_dir is not None:
+        task_dir = require_task_dir(start, args.task_dir)
+        script_path = (task_dir / args.script).resolve()
+    else:
+        script_path = Path(args.script).resolve()
+        task_dir = find_task_dir(script_path.parent) or find_task_dir(start)
+        if task_dir is None:
+            raise SystemExit(f"`{command_label}` requires a task directory or --task-dir")
     if not script_path.is_file():
         raise SystemExit(f"script not found: {script_path}")
 
-    task_dir = _resolve_ahc_task_dir(
-        start=Path.cwd(),
-        script_path=script_path,
-        explicit=getattr(args, "task_dir", None),
-        command_label=command_label,
-    )
-    script_to_test = script_path
-    generated_submit = False
-    if has_cplib_imports(script_path):
-        generated_submit = True
-        output_path = script_path.with_name(args.output)
-        expand_args = argparse.Namespace(script=str(script_path), output=str(output_path), copy=False)
-        command_expand(expand_args)
-        script_to_test = output_path.resolve()
-
+    safety.guard_script(args, task_dir, script_path)
+    args.original = script_path
+    script_to_test = _prepare_test_script(args, script_path)
+    record = records.test_record(task_dir, script_path, script_to_test, "ahc")
     args._ahc_command_label = command_label
     result = _run_ahc_batch_test(args, task_dir=task_dir, script_path=script_to_test)
+    records.record_result(task_dir, record, result == 0)
     if args.copy:
         copy_to_clipboard(script_to_test)
-    if generated_submit:
+    if script_to_test != script_path:
         print(f"Tested expanded artifact: {script_to_test.name}")
     if result == 0 and args.submit:
         if command_label == "ct test --ahc":
             print("AHC batch completed without failures; invoking submit flow")
         else:
             print("AHC run completed without failures; invoking submit flow")
-        submit_args = build_submit_args_from_test(args, task_dir=script_to_test.parent, script_name=script_to_test.name)
-        command_submit(submit_args)
+        submit_args = build_submit_args_from_test(
+            args, task_dir=task_dir, script_path=script_to_test, expand_output=args.output
+        )
+        return command_submit(submit_args)
     return result
 
 
+def run_single_case(path: Path, options: argparse.Namespace) -> int:
+    args = build_parser().parse_args(["test", "--no-copy"])
+    args.mode = safety.mode_for(options, path.parent.parent.parent)
+    args.suite = "single"
+    args.case_path = path
+    return command_test(args)
+
+
 def command_test(args: argparse.Namespace) -> int:
+    if getattr(args, "on_save", False):
+        if args.no_expand and (args.include_original or args.strip_comments):
+            raise SystemExit("--no-expand cannot be combined with expansion flags")
+        if not Path(args.script).is_file():
+            raise SystemExit(f"script not found: {args.script}")
+        return cases.watch(args, command_test)
+    if getattr(args, "suite", "all") != "all" and (args.ahc or args.interactive_judge):
+        raise SystemExit("case filters require a non-interactive sample test")
+    if getattr(args, "suite", "all") == "custom" and args.submit:
+        raise SystemExit("--custom-only cannot be combined with --submit")
     ahc_mode = getattr(args, "ahc", False)
     parallel = getattr(args, "parallel", 1)
     if args.watch and not args.submit:
@@ -2006,6 +2071,7 @@ def command_test(args: argparse.Namespace) -> int:
 
     if ahc_mode:
         ahc_args = argparse.Namespace(
+            mode=safety.mode_for(args, script_path.parent.parent),
             script=args.script,
             task_dir=None,
             parallel=parallel,
@@ -2019,6 +2085,9 @@ def command_test(args: argparse.Namespace) -> int:
             open_web_visualizer=False,
             timeout=args.timeout,
             output=args.output,
+            no_expand=args.no_expand,
+            include_original=args.include_original,
+            strip_comments=args.strip_comments,
             copy=args.copy,
             submit=args.submit,
             submit_url=args.submit_url,
@@ -2036,15 +2105,15 @@ def command_test(args: argparse.Namespace) -> int:
         ahc_args._ahc_command_label = "ct test --ahc"
         return command_ahc_run(ahc_args)
 
-    script_to_test = script_path
-    generated_submit = False
-    if has_cplib_imports(script_path):
-        generated_submit = True
-        output_path = script_path.with_name(args.output)
-        expand_args = argparse.Namespace(script=str(script_path), output=str(output_path), copy=False)
-        command_expand(expand_args)
-        script_to_test = output_path
-
+    task_dir = script_path.parent
+    safety.guard_script(args, task_dir, script_path)
+    args.original = script_path
+    script_to_test = _prepare_test_script(args, script_path)
+    for judge in (args.interactive_judge, args.judge_command):
+        if judge:
+            for token in shlex.split(judge):
+                if token.endswith(".py") and (task_dir / token).is_file():
+                    safety.guard_script(args, task_dir, task_dir / token)
     if args.interactive_judge is not None:
         cmd = [
             sys.executable,
@@ -2072,20 +2141,39 @@ def command_test(args: argparse.Namespace) -> int:
         if args.judge_command is not None:
             cmd.extend(["--judge-command", args.judge_command])
 
-    run_checked_live(cmd, cwd=script_to_test.parent)
+    cmd.extend(cases.select_tests(task_dir, args))
+    suite = "interactive" if args.interactive_judge else getattr(args, "suite", "all")
+    record = records.test_record(task_dir, script_path, script_to_test, suite)
+    try:
+        run_checked_live(cmd, cwd=script_to_test.parent)
+    except (subprocess.CalledProcessError, KeyboardInterrupt):
+        records.record_result(task_dir, record, False)
+        raise
+    if record["sha256"] != safety.digest(script_to_test.read_bytes()) or record["source_hash"] != safety.digest(script_path.read_bytes()):
+        records.record_result(task_dir, record, False)
+        raise SystemExit("File changed during test. Retest before submitting.")
+    records.record_result(task_dir, record, True)
 
     if args.copy:
         copy_to_clipboard(script_to_test)
-    if generated_submit:
+    if script_to_test != script_path:
         print(f"Tested expanded artifact: {script_to_test.name}")
     if args.submit:
         print("All sample tests passed; invoking submit flow")
-        submit_args = build_submit_args_from_test(args, task_dir=script_to_test.parent, script_name=script_to_test.name)
-        command_submit(submit_args)
+        submit_args = build_submit_args_from_test(
+            args, task_dir=script_to_test.parent, script_path=script_to_test, expand_output=args.output
+        )
+        return command_submit(submit_args)
     return 0
 
 
 def command_submit(args: argparse.Namespace) -> int:
+    verdict = _submit_and_watch(args)
+    return 0 if verdict is None or verdict["status"] == "AC" else 1
+
+
+def _checked_submission(args: argparse.Namespace):
+    """Prepare and verify the exact source bytes without contacting the judge."""
     task_dir = require_task_dir(Path.cwd(), args.task_dir)
     contest_dir = task_dir.parent
 
@@ -2095,13 +2183,25 @@ def command_submit(args: argparse.Namespace) -> int:
 
     submit_path = script_path
     if has_cplib_imports(script_path):
-        output_path = task_dir / args.output
-        expand_args = argparse.Namespace(script=str(script_path), output=str(output_path), copy=False)
-        command_expand(expand_args)
-        submit_path = output_path.resolve()
+        submit_path = _expand_for_run(args, script_path, task_dir / args.output).resolve()
 
     url = args.url or resolve_task_url(contest_dir, task_dir)
-    settings = resolve_submit_settings(task_dir, args)
+    original = getattr(args, "original", script_path)
+    args.expanded = original != submit_path
+    defaults = load_submit_defaults(require_workspace_root(task_dir, None))
+    data, source = records.preflight(task_dir, original, submit_path, url, args, defaults.cplib_source_url)
+    return task_dir, submit_path, url, data, source, defaults
+
+
+def command_check(args: argparse.Namespace) -> int:
+    _checked_submission(args)
+    return 0
+
+
+def _submit_and_watch(args: argparse.Namespace) -> dict[str, object] | None:
+    """Return a verdict only when watching a real submission."""
+    task_dir, submit_path, url, data, source, defaults = _checked_submission(args)
+    settings = resolve_submit_settings(defaults, args)
 
     cmd = [sys.executable, "-m", "onlinejudge_command.main", "submit"]
     if settings["language"] is not None:
@@ -2126,25 +2226,47 @@ def command_submit(args: argparse.Namespace) -> int:
         print(f"Resolved submit file: {submit_path}")
         print("Dry run command:")
         print(" ".join(cmd))
-        return 0
+        return None
 
     print(f"Resolved task URL: {url}")
     print(f"Resolved submit file: {submit_path}")
-    output = run_checked_live(cmd, cwd=submit_path.parent)
+    # oj may wait for confirmation. Freeze the bytes we just checked so
+    # an editor save cannot change the submission or its local snapshot.
+    with TemporaryDirectory(prefix="ct-submit-") as temp:
+        frozen = Path(temp) / submit_path.name
+        frozen.write_bytes(data)
+        cmd[-1] = str(frozen)
+        output = run_checked_live(cmd, cwd=submit_path.parent)
     submission_url = extract_submission_url(output)
-    if submission_url is not None:
-        state = build_submission_state(
-            submission_url=submission_url,
-            task_url=url,
-            submit_file=str(submit_path),
-        )
-        state_path = save_latest_submission_state(task_dir, state)
-        print(f"Saved latest submission state: {state_path}")
+    if submission_url is None:
+        records.snapshot(task_dir, {"task_url": url, "saved_at": safety.now().isoformat(),
+                                    "status": "unconfirmed"}, data, source)
         if args.watch:
-            status_data = _watch_submission_until_final(task_dir, interval=args.watch_interval)
-            return 0 if str(status_data["status"]) == "AC" else 1
-    else:
+            raise SystemExit("Cannot watch this submission: oj did not report its URL. Check AtCoder before resubmitting.")
         print("Warning: failed to detect submission URL from submit output")
+        return None
+
+    state = build_submission_state(submission_url=submission_url, task_url=url, submit_file=str(submit_path))
+    records.snapshot(task_dir, state, data, source)
+    state_path = save_latest_submission_state(task_dir, state)
+    print(f"Saved latest submission state: {state_path}")
+    if args.watch:
+        return _watch_submission_until_final(task_dir, state, interval=args.watch_interval)
+    return None
+
+
+def command_ai_current(args: argparse.Namespace) -> int:
+    config = load_ai_config(find_workspace_root(Path.cwd()))
+    provider, model = resolve_provider_and_model(config, provider=args.provider, model=args.model)
+    print(f"Provider: {provider}\nModel: {model}")
+    return 0
+
+
+def command_ai_models(args: argparse.Namespace) -> int:
+    config = load_ai_config(find_workspace_root(Path.cwd()))
+    provider = resolve_provider(config, args.provider)
+    for model in list_provider_models(config, provider):
+        print(model)
     return 0
 
 
@@ -2165,6 +2287,10 @@ def command_ai_solve(args: argparse.Namespace) -> int:
         if args.retry_on_verdict and not args.submit:
             raise SystemExit("`ct ai solve --all --retry-on-verdict` requires --submit")
 
+        mode = safety.mode_for(args, contest_dir)
+        safety.require_ai(contest_dir, mode)
+        if args.submit and (not args.allow_ai_submit or load_ai_policy(contest_dir).submission != "allowed"):
+            raise SystemExit("AI batch submission requires --allow-ai-submit and ai_policy.submission allowed")
         task_dirs = _build_ai_batch_task_dirs(contest_dir)
         require_exact_confirmation(
             "\n".join(
@@ -2194,6 +2320,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
             )
 
         result, _failed_tasks = _run_ai_batch_for_tasks(
+            mode=mode,
             contest_id=contest_id,
             task_dirs=task_dirs,
             test=args.test,
@@ -2230,6 +2357,8 @@ def command_ai_solve(args: argparse.Namespace) -> int:
         raise SystemExit("AI verdict retry requires --submit")
 
     require_ai_execution_flag(args.allow_ai)
+    mode = safety.mode_for(args, contest_dir)
+    safety.require_ai(contest_dir, mode)
     provider, model = resolve_provider_and_model(config, provider=args.provider, model=args.model)
     require_exact_confirmation(
         build_execution_confirmation_message(
@@ -2245,6 +2374,8 @@ def command_ai_solve(args: argparse.Namespace) -> int:
 
     output_name = args.output or config.output
     output_path = (task_dir / output_name).resolve()
+    if output_path.parent != task_dir:
+        raise SystemExit("AI output must be inside the selected task")
     prompt = build_problem_prompt(task_dir)
     if args.submit:
         if not args.allow_ai_submit:
@@ -2272,23 +2403,18 @@ def command_ai_solve(args: argparse.Namespace) -> int:
         test_failed_exc: subprocess.CalledProcessError | None = None
         test_directive = AITestDirective()
         for attempt in range(1, config.max_attempts + 1):
-            if provider == "ollama":
-                base_url = config.ollama.base_url
-                think = config.ollama.think
-            else:
-                base_url = getattr(config, provider).base_url
-                think = "n/a"
+            think = config.ollama.think if provider == "ollama" else "n/a"
             print(
                 "Sending AI request:"
                 f" provider={provider}"
                 f" model={model}"
-                f" url={base_url}"
                 f" prompt_chars={len(prompt)}"
                 f" think={think}"
                 f" timeout={config.request_timeout}"
                 f" attempt={attempt}/{config.max_attempts}"
                 f" submission_attempt={submission_attempt}/{total_submission_attempts}"
             )
+            safety.require_ai(contest_dir, mode)
             response = generate_solution(provider=provider, model=model, prompt=prompt, config=config)
             print("Received AI response")
             if response.timed_out:
@@ -2336,6 +2462,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
 
             print(f"Writing generated code to {output_path}")
             output_path.write_text(source, encoding="utf-8")
+            safety.remember_generated(task_dir, output_path)
             output_path.chmod(0o755)
             print(f"Generated AI solution: {output_path}")
             test_directive = directive
@@ -2343,6 +2470,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
             if args.test or args.submit:
                 if directive.mode == "special_judge":
                     _generate_ai_auxiliary_file(
+                        contest_mode=mode,
                         task_dir=task_dir,
                         path=task_dir / "spj.py",
                         mode="special_judge",
@@ -2353,6 +2481,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
                     )
                 elif directive.mode == "interactive":
                     _generate_ai_auxiliary_file(
+                        contest_mode=mode,
                         task_dir=task_dir,
                         path=task_dir / "interactive_judge.py",
                         mode="interactive",
@@ -2366,12 +2495,16 @@ def command_ai_solve(args: argparse.Namespace) -> int:
                 return 0
 
             test_args = argparse.Namespace(
+                mode=mode,
                 script=str(output_path),
                 error=args.error or test_directive.error,
                 timeout=args.timeout,
                 judge_command=(f"{sys.executable} spj.py" if test_directive.mode == "special_judge" else None),
                 interactive_judge=(f"{sys.executable} interactive_judge.py" if test_directive.mode == "interactive" else None),
                 output=args.expand_output,
+                no_expand=False,
+                include_original=False,
+                strip_comments=False,
                 copy=args.copy,
                 submit=False,
                 watch=False,
@@ -2409,27 +2542,17 @@ def command_ai_solve(args: argparse.Namespace) -> int:
         if not args.submit:
             return 0
 
-        submit_args = argparse.Namespace(
-            script=output_path.name,
-            task_dir=str(task_dir),
-            url=args.submit_url,
-            output=args.expand_output,
-            language=args.submit_language,
-            python_version=args.submit_python_version,
-            python_interpreter=args.submit_python_interpreter,
-            wait=args.submit_wait,
-            open=args.submit_open,
-            yes=args.submit_yes,
-            guess=args.submit_guess,
-            dry_run=args.submit_dry_run,
+        submit_args = build_submit_args_from_test(
+            args, task_dir=task_dir, script_path=output_path, expand_output=args.expand_output
         )
-        submit_result = command_submit(submit_args)
-        if args.submit_dry_run:
-            return submit_result
-        if not args.watch and not args.retry_on_verdict:
-            return submit_result
-
-        status_data = _watch_submission_until_final(task_dir, interval=args.watch_interval or config.watch_interval)
+        submit_args.confirmed_ai = True
+        submit_args.mode = mode
+        submit_args.watch = args.watch or args.retry_on_verdict
+        if submit_args.watch_interval is None:
+            submit_args.watch_interval = config.watch_interval
+        status_data = _submit_and_watch(submit_args)
+        if status_data is None:
+            return 0
         final_status = str(status_data["status"])
         if final_status == "AC":
             return 0
@@ -2450,7 +2573,8 @@ def command_ai_solve(args: argparse.Namespace) -> int:
 def _resolve_submission_target(args: argparse.Namespace) -> tuple[Path | None, str]:
     task_dir = require_task_dir(Path.cwd(), args.task_dir) if args.task_dir is not None else find_task_dir(Path.cwd())
     if args.url is not None:
-        return task_dir, args.url
+        # A lookup by URL must never replace the latest unrelated submission.
+        return None, args.url
     if task_dir is None:
         raise SystemExit("failed to locate task directory; specify --task-dir or --url")
     state = load_latest_submission_state(task_dir)
@@ -2471,8 +2595,7 @@ def _print_submission_status(status_data: dict[str, object]) -> None:
         print(f"Memory: {status_data['memory']}")
 
 
-def _watch_submission_until_final(task_dir: Path, *, interval: float) -> dict[str, object]:
-    latest_state = load_latest_submission_state(task_dir)
+def _watch_submission_until_final(task_dir: Path, latest_state: dict[str, object], *, interval: float) -> dict[str, object]:
     submission_url = latest_state.get("submission_url")
     if not isinstance(submission_url, str) or not submission_url:
         raise SystemExit("latest submission state is missing submission_url")
@@ -2495,6 +2618,7 @@ def _watch_submission_until_final(task_dir: Path, *, interval: float) -> dict[st
 
 def _generate_ai_auxiliary_file(
     *,
+    contest_mode: str,
     task_dir: Path,
     path: Path,
     mode: str,
@@ -2505,6 +2629,7 @@ def _generate_ai_auxiliary_file(
 ) -> None:
     prompt = build_auxiliary_judge_prompt(task_dir, solution_source=solution_source, mode=mode)
     for attempt in range(1, config.max_attempts + 1):
+        safety.require_ai(task_dir.parent, contest_mode)
         response = generate_solution(provider=provider, model=model, prompt=prompt, config=config)
         if response.timed_out:
             if attempt >= config.max_attempts:
@@ -2533,6 +2658,7 @@ def _generate_ai_auxiliary_file(
             continue
 
         path.write_text(auxiliary_source, encoding="utf-8")
+        safety.remember_generated(task_dir, path)
         path.chmod(0o755)
         print(f"Generated AI auxiliary file: {path}")
         return
@@ -2571,9 +2697,26 @@ def command_watch(args: argparse.Namespace) -> int:
         time.sleep(args.interval)
 
 
+def _add_expansion_options(parser: argparse.ArgumentParser, *, allow_skip: bool = False) -> None:
+    if allow_skip:
+        parser.add_argument("--no-expand", action="store_true", help="test the original script without expanding cplib imports")
+    parser.add_argument("--include-original", action="store_true", help="include the original source as comments in the expanded file")
+    parser.add_argument("--strip-comments", action="store_true", help="strip comments, docstrings and standalone strings from the expanded body")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ct")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    shell_parser = subparsers.add_parser("shell", aliases=["interactive"], help="work on multiple tasks without changing directories")
+    shell_parser.add_argument("target", nargs="?", help="initial contest ID or contest/label")
+    shell_parser.add_argument("--workspace")
+    shell_parser.add_argument("--provider", choices=AI_PROVIDERS, help="AI provider for this session")
+    shell_parser.add_argument("--model", help="AI model for this session")
+    editor = shell_parser.add_mutually_exclusive_group()
+    editor.add_argument("--layout", help="open layout to use for edit and open")
+    editor.add_argument("--code", action="store_true", help="use VS Code for edit and open")
+    shell_parser.set_defaults(func=partial(run_shell, parser=parser))
 
     new_parser = subparsers.add_parser("new", help="create a new contest scaffold")
     new_parser.add_argument("contest_id")
@@ -2586,6 +2729,8 @@ def build_parser() -> argparse.ArgumentParser:
     new_parser.add_argument("--ai-notes")
     new_parser.add_argument("--allow-ai", action="store_true")
     new_parser.add_argument("--ai-solve-all", action="store_true")
+    new_parser.add_argument("--provider", choices=AI_PROVIDERS, help="AI provider for --ai-solve-all")
+    new_parser.add_argument("--model", help="AI model for --ai-solve-all")
     new_parser.add_argument("--test", action=argparse.BooleanOptionalAction, default=False)
     new_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
     new_parser.add_argument("--watch", action=argparse.BooleanOptionalAction, default=False)
@@ -2611,7 +2756,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_parser.set_defaults(func=command_fetch)
 
     random_parser = subparsers.add_parser("random", help="initialize or run random-test helpers")
-    random_parser.add_argument("action", nargs="?", choices=["init", "test"], default="init")
+    random_parser.add_argument("action", nargs="?", choices=["init", "test", "replay", "shrink", "promote"], default="init")
     random_parser.add_argument("script", nargs="?")
     random_parser.add_argument("--task-dir")
     random_parser.add_argument("--force", action="store_true")
@@ -2702,11 +2847,21 @@ def build_parser() -> argparse.ArgumentParser:
     expand_parser = subparsers.add_parser("expand", help="expand cplib imports for submission")
     expand_parser.add_argument("script", nargs="?", default="main.py")
     expand_parser.add_argument("--output", default="submit.py")
+    _add_expansion_options(expand_parser)
     expand_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
     expand_parser.set_defaults(func=command_expand)
 
     ai_parser = subparsers.add_parser("ai", help="generate an AI-written solution with guarded execution")
     ai_subparsers = ai_parser.add_subparsers(dest="ai_command", required=True)
+
+    current_parser = ai_subparsers.add_parser("current", help="show the selected AI provider and model offline")
+    current_parser.add_argument("--provider", choices=AI_PROVIDERS)
+    current_parser.add_argument("--model")
+    current_parser.set_defaults(func=command_ai_current)
+
+    models_parser = ai_subparsers.add_parser("models", help="list models available from the selected provider")
+    models_parser.add_argument("--provider", choices=AI_PROVIDERS)
+    models_parser.set_defaults(func=command_ai_models)
 
     ai_prompt_parser = ai_subparsers.add_parser("prompt", help="preview resolved prompts without calling AI")
     ai_prompt_parser.add_argument("--task-dir")
@@ -2716,7 +2871,7 @@ def build_parser() -> argparse.ArgumentParser:
     ai_solve_parser.add_argument("--all", action="store_true")
     ai_solve_parser.add_argument("--contest-dir")
     ai_solve_parser.add_argument("--task-dir")
-    ai_solve_parser.add_argument("--provider", choices=["openai", "ollama", "omlx"])
+    ai_solve_parser.add_argument("--provider", choices=AI_PROVIDERS)
     ai_solve_parser.add_argument("--model")
     ai_solve_parser.add_argument("--output")
     ai_solve_parser.add_argument("--allow-ai", action="store_true")
@@ -2761,6 +2916,7 @@ def build_parser() -> argparse.ArgumentParser:
     ahc_run_parser.add_argument("--open-web-visualizer", action=argparse.BooleanOptionalAction, default=False)
     ahc_run_parser.add_argument("-t", "--timeout", type=float, default=2.0)
     ahc_run_parser.add_argument("--output", default="submit.py")
+    _add_expansion_options(ahc_run_parser, allow_skip=True)
     ahc_run_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
     ahc_run_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
     ahc_run_parser.add_argument("--submit-url")
@@ -2788,6 +2944,7 @@ def build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument("--judge-command")
     test_parser.add_argument("--interactive-judge")
     test_parser.add_argument("--output", default="submit.py")
+    _add_expansion_options(test_parser, allow_skip=True)
     test_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
     test_parser.add_argument("--submit", action=argparse.BooleanOptionalAction, default=False)
     test_parser.add_argument("--submit-url")
@@ -2808,6 +2965,7 @@ def build_parser() -> argparse.ArgumentParser:
     submit_parser.add_argument("--task-dir")
     submit_parser.add_argument("--url")
     submit_parser.add_argument("--output", default="submit.py")
+    _add_expansion_options(submit_parser)
     submit_parser.add_argument("--language")
     submit_parser.add_argument("--python-version", choices=["2", "3", "auto", "all"])
     submit_parser.add_argument("--python-interpreter", choices=["cpython", "pypy", "all"])
@@ -2830,6 +2988,40 @@ def build_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--url")
     watch_parser.add_argument("--interval", type=float, default=2.0)
     watch_parser.set_defaults(func=command_watch)
+    check = subparsers.add_parser("check", help="inspect the submission artifact without submitting")
+    check.add_argument("script", nargs="?", default="main.py")
+    check.add_argument("--task-dir")
+    check.add_argument("--url")
+    check.add_argument("--output", default="submit.py")
+    _add_expansion_options(check)
+    check.set_defaults(func=command_check)
+    history = subparsers.add_parser("history", help="show local submission snapshots")
+    history.add_argument("action", nargs="?", choices=["list", "diff", "restore"], default="list")
+    history.add_argument("ids", nargs="*", type=int)
+    history.add_argument("--task-dir")
+    history.set_defaults(func=records.history)
+    new_parser.add_argument("--ai-execution", choices=["allowed", "forbidden", "unknown"])
+    practice.register(subparsers, command_main_new)
+    case = subparsers.add_parser("case", help="manage local custom inputs and expected outputs")
+    case.add_argument("action", choices=["add", "list", "run", "delete"])
+    case.add_argument("number", nargs="?", type=int)
+    case.add_argument("--input", type=Path)
+    case.add_argument("--expected", type=Path)
+    case.add_argument("--task-dir")
+    case.set_defaults(func=partial(cases.command_case, run=run_single_case))
+    benchmark = subparsers.add_parser("bench", help="compare local Python scripts and interpreters")
+    benchmark.add_argument("scripts", nargs="*", default=["main.py"])
+    benchmark.add_argument("--repeat", type=int, default=3)
+    benchmark.add_argument("--timeout", type=float, default=5.0)
+    benchmark.set_defaults(func=bench.bench)
+    test_parser.add_argument("--on-save", action="store_true", help="repeat local tests on script changes, no copying or submission")
+    for target in (test_parser, benchmark):
+        suite = target.add_mutually_exclusive_group()
+        suite.add_argument("--samples-only", action="store_const", dest="suite", const="samples")
+        suite.add_argument("--custom-only", action="store_const", dest="suite", const="custom")
+        target.set_defaults(suite="all")
+    for target in (expand_parser, benchmark, case, random_parser, shell_parser, new_parser, ai_solve_parser, open_parser, switch_parser, test_parser, ahc_run_parser, check, submit_parser):
+        safety.add_modes(target)
     return parser
 
 

@@ -23,9 +23,9 @@ CONFIG = dict(
 )
 
 
-def main() -> None:
-    run_tester(**CONFIG)
+def main() -> int:
+    return 0 if run_tester(**CONFIG) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

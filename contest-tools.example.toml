@@ -1,0 +1,40 @@
+# Copy to contest-tools.toml in your own workspace and ignore that file in Git.
+# Paths are relative to the workspace. Keep API keys in environment variables.
+
+[workspace]
+contests_dir = "contests"
+
+[submit]
+python_interpreter = "pypy"
+yes = false
+# Set this to the public URL your expander includes in the source.
+# cplib_source_url = "https://github.com/toyuzuko/cplib"
+
+[open]
+# Uncomment to open VS Code by default.
+# default_layout = "vscode"
+
+[open.layouts.vscode]
+command = ["code", "{target}"]
+print_path = false
+
+[switch.layouts.vscode]
+command = ["code", "--reuse-window", "{main_py}"]
+
+# Selecting a provider does not enable AI generation.
+[ai]
+# default_provider = "omlx"
+
+[ai.omlx]
+base_url = "http://localhost:8000/v1"
+api_key_env = "OMLX_API_KEY"
+# model = "YOUR_MODEL_ID"
+
+[ai.ollama]
+base_url = "http://localhost:11434"
+api_key_env = "OLLAMA_API_KEY"
+think = false
+# model = "YOUR_MODEL_ID"
+
+[ai.openai]
+api_key_env = "OPENAI_API_KEY"

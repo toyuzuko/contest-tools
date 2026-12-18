@@ -4,7 +4,9 @@ import tomllib
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
+from urllib.parse import urlsplit
 
+DEFAULT_CPLIB_SOURCE_URL = "https://github.com/toyuzuko/cplib"
 CONFIG_FILE_NAME = "contest-tools.toml"
 TEMPLATE_NAMES = ("main", "generator", "judge", "naive", "tester")
 
@@ -47,6 +49,7 @@ class SubmitDefaults:
     open: bool | None = None
     yes: bool | None = None
     guess: bool | None = None
+    cplib_source_url: str = DEFAULT_CPLIB_SOURCE_URL
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,20 @@ def _load_config(workspace_root: Path | None) -> tuple[dict, Path | None]:
         return tomllib.loads(config_path.read_text(encoding="utf-8")), config_path
     except tomllib.TOMLDecodeError as exc:
         raise SystemExit(f"failed to parse {config_path}: {exc}") from exc
+
+
+def load_contests_dir(workspace_root: Path) -> Path:
+    config, config_path = _load_config(workspace_root)
+    workspace = config.get("workspace", {})
+    if not isinstance(workspace, dict):
+        raise SystemExit(f"[workspace] must be a table in {config_path}")
+    raw = workspace.get("contests_dir", "contests")
+    if not isinstance(raw, str) or not raw.strip():
+        raise SystemExit(f"workspace.contests_dir must be a non-empty string in {config_path}")
+    directory = _resolve_config_path(workspace_root, raw)
+    if directory.exists() and not directory.is_dir():
+        raise SystemExit(f"contest storage is not a directory: {directory}")
+    return directory
 
 
 def load_template_bundle(workspace_root: Path | None) -> TemplateBundle:
@@ -144,7 +161,19 @@ def load_submit_defaults(workspace_root: Path | None) -> SubmitDefaults:
             raise SystemExit(f"submit.{key} must be a number in {config_path}")
         return float(value)
 
+    source_url = get_optional_str("cplib_source_url")
+    if source_url is not None:
+        try:
+            parsed = urlsplit(source_url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                    or parsed.query or parsed.fragment or any(c.isspace() for c in source_url)):
+                raise ValueError
+            _ = parsed.port
+        except ValueError:
+            raise SystemExit("submit.cplib_source_url must be a public HTTPS URL without credentials, query or fragment") from None
+
     return SubmitDefaults(
+        cplib_source_url=source_url or DEFAULT_CPLIB_SOURCE_URL,
         language=get_optional_str("language"),
         python_version=get_optional_str("python_version"),
         python_interpreter=get_optional_str("python_interpreter"),
