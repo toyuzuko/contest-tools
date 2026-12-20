@@ -8,6 +8,8 @@ AtCoder の問題準備、解答の編集、テスト、提出、復習をター
 
 macOS または Linux で Git と [uv](https://docs.astral.sh/uv/getting-started/installation/) を用意し、任意の親ディレクトリで次を実行します。`expander.sh` と関連スクリプトを使うため、**contest-tools の隣に cplib を置いてください**。公開版の `oj` は uv がインストールします。
 
+Ubuntu で PyPy 用のビルド済みパッケージがない場合、`uv sync` はソースからビルドします。`lxml` の開発用パッケージは `sudo apt-get update && sudo apt-get install build-essential libxml2-dev libxslt1-dev zlib1g-dev` で導入できます。`rpds-py` もビルドする場合は、[Rust と Cargo](https://rustup.rs/) の最新安定版も用意してください。
+
 ```bash
 git clone https://github.com/toyuzuko/cplib.git
 git clone https://github.com/toyuzuko/contest-tools.git

@@ -8,6 +8,8 @@ A Python 3.11 CLI for preparing AtCoder tasks, editing solutions, testing, submi
 
 Install Git and [uv](https://docs.astral.sh/uv/getting-started/installation/) on macOS or Linux. Start in any parent directory. **Keep cplib next to contest-tools** for its expander script and supporting files. uv installs the published version of `oj`.
 
+On Ubuntu, `uv sync` builds dependencies from source when wheels for your PyPy version are unavailable. For `lxml`, run `sudo apt-get update && sudo apt-get install build-essential libxml2-dev libxslt1-dev zlib1g-dev`. If `rpds-py` also builds from source, install the latest stable [Rust and Cargo](https://rustup.rs/).
+
 ```bash
 git clone https://github.com/toyuzuko/cplib.git
 git clone https://github.com/toyuzuko/contest-tools.git
