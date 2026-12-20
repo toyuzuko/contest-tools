@@ -232,7 +232,9 @@ ct switch abc999/B --layout vscode
 - `cplib` 展開が必要な場合
   - `submit.py` などの展開後 artifact を作ってテストします。
   - 自動 submit でもそのテスト済み artifact を使います。
-- macOS で `pbcopy` があれば、テストした artifact を clipboard に送ります。
+- macOS で `pbcopy` があれば、テスト成功後にツールの出典を付けてコピーします。
+
+`ct expand` の出力、クリップボードに送るコード、`ct submit` の提出内容には、冒頭に `# Tool: https://github.com/toyuzuko/contest-tools` を付けます。シバンと文字コード指定はその前に残し、`cplib` 展開時はライブラリの出典も残します。元の `main.py` は変更しません。このコメントは使用したツールを示します。解答のAI生成を示すものではありません。大会前の公開が必要なコードについては、第三者が参照先と公開時期を確認できることを確かめてください。
 
 #### 展開オプション
 
@@ -243,7 +245,7 @@ ct test --strip-comments
 ct test --include-original --strip-comments
 ```
 
-- `--no-expand` は元のファイルを直接テストし、`submit.py` を作成・更新しません。クリップボードにも元のファイルをコピーします。コピーを省くには `--no-copy` を追加します。
+- `--no-expand` は元のファイルを直接テストし、`submit.py` を作成・更新しません。コピー時には未展開のコードにツールの出典を付けます。コピーを省くには `--no-copy` を追加します。
 - `--include-original` は展開前のソース全体を展開後のファイルの先頭にコメントとして収録します。
 - `--strip-comments` は展開後の本体からコメント、docstring、単独の文字列リテラルを削除します。ヘッダーと `--include-original` で収録した元コードは残ります。
 

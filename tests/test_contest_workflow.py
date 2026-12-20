@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from contest_tools import ai, atcoder, cases, cli, safety
+from contest_tools import ai, atcoder, cases, cli, records, safety
 from contest_tools.workspace import write_json
 
 
@@ -298,15 +298,75 @@ def test_sample_change_and_failed_sample_are_not_hidden_by_custom_test(task, mon
 def test_submit_freezes_checked_file_before_oj(task, monkeypatch):
     source = task / "main.py"
     before = source.read_bytes()
+    submitted = b"# Tool: https://github.com/toyuzuko/contest-tools\n" + before
 
     def submit(cmd, *, cwd):
         source.write_text("print('modified')\n")
-        assert Path(cmd[-1]).read_bytes() == before
+        assert Path(cmd[-1]).read_bytes() == submitted
         return "https://atcoder.jp/contests/abc999/submissions/99"
 
     monkeypatch.setattr(cli, "run_checked_live", submit)
     assert cli.main(["submit"]) == 0
-    assert (task / ".ct-local/history/000001/submitted.py").read_bytes() == before
+    assert (task / ".ct-local/history/000001/submitted.py").read_bytes() == submitted
+    assert (task / ".ct-local/history/000001/original.py").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [b"", b"#!/usr/bin/env python3\n", b"\xef\xbb\xbf# coding: utf-8\n", b"# license\r\n# coding: utf-8\r\n"],
+)
+def test_tool_header_preserves_python_preamble(prefix):
+    body = b"from __future__ import annotations\nprint(1)\n"
+    data = records.submission_bytes(prefix + body)
+    newline = b"\r\n" if prefix.endswith(b"\r\n") else b"\n"
+    assert data == prefix + b"# Tool: https://github.com/toyuzuko/contest-tools" + newline + body
+    assert records.submission_bytes(data) == data
+    compile(data, "submit.py", "exec")
+
+
+def test_no_expand_copy_and_submit_share_header(task, monkeypatch, capsys):
+    source = (task / "main.py").read_bytes()
+    expected = b"# Tool: https://github.com/toyuzuko/contest-tools\n" + source
+    copied, sent = [], []
+
+    def run(cmd, *, cwd):
+        if cmd[3] == "submit":
+            sent.append(Path(cmd[-1]).read_bytes())
+            return "https://atcoder.jp/contests/abc999/submissions/123"
+        return ""
+
+    def copy(cmd, *, input, check):
+        copied.append(input)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cli, "run_checked_live", run)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "pbcopy")
+    monkeypatch.setattr(cli.subprocess, "run", copy)
+    assert cli.main(["test", "--no-expand", "--submit"]) == 0
+    assert copied == sent == [expected]
+    assert safety.digest(expected) in capsys.readouterr().out
+    assert (task / "main.py").read_bytes() == source
+    assert not (task / "submit.py").exists()
+    assert cli.main(["expand", "--no-copy"]) == 0
+    assert (task / "submit.py").read_bytes() == expected
+
+
+def test_expanded_tool_and_library_credits_survive_comment_stripping(task, monkeypatch):
+    (task / "main.py").write_text("import cplib\n")
+    monkeypatch.setattr(cli, "locate_cplib_expander", lambda _: Path("expander.sh"))
+
+    def expand(cmd, *, cwd):
+        assert "--strip-comments" in cmd
+        Path(cmd[-1]).write_text("#!/usr/bin/env python3\n# https://github.com/toyuzuko/cplib\nprint(1)\n")
+
+    monkeypatch.setattr(cli, "run_checked", expand)
+    assert cli.main(["expand", "--strip-comments", "--no-copy"]) == 0
+    data = (task / "submit.py").read_bytes()
+    assert data.startswith(
+        b"#!/usr/bin/env python3\n# Tool: https://github.com/toyuzuko/contest-tools\n"
+        b"# https://github.com/toyuzuko/cplib\n"
+    )
+    assert records.submission_bytes(data) == data
 
 
 def test_stripping_generated_header_does_not_unlock_submission(task):

@@ -1608,7 +1608,7 @@ def test_test_finds_cplib_expander_and_tests_expanded_artifact(
     monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd=None: executed.append((cmd, cwd)) or "")
 
     assert cli.main(["test", "--no-copy"]) == 0
-    assert output_path.read_text(encoding="utf-8") == "print('expanded')\n"
+    assert output_path.read_text(encoding="utf-8") == "# Tool: https://github.com/toyuzuko/contest-tools\nprint('expanded')\n"
     assert len(executed) == 1
     cmd, cwd = executed[0]
     assert cmd[:4] == [sys.executable, "-m", "onlinejudge_command.main", "t"]
@@ -1638,7 +1638,7 @@ def test_expander_checks_permissions_and_resolves_relative_override(tmp_path, mo
     assert cli.locate_cplib_expander(task) == current
     monkeypatch.setattr(cli, "run_checked_live", lambda cmd, cwd: "")
     assert cli.main(["test", "contests/abc999/A/main.py", "--no-copy"]) == 0
-    assert (task / "submit.py").read_text() == "print(42)\n"
+    assert (task / "submit.py").read_text() == "# Tool: https://github.com/toyuzuko/contest-tools\nprint(42)\n"
 
 
 def test_test_submits_expanded_artifact_when_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

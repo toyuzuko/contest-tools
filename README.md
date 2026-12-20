@@ -232,7 +232,9 @@ To make these layouts the defaults, set `default_layout = "vscode"` under both `
   - test the expanded artifact such as `submit.py`
   - reuse the tested expanded artifact for auto-submit
 - on macOS with `pbcopy`
-  - copy the tested artifact to the clipboard
+  - copy the tested code with a tool credit to the clipboard
+
+`ct expand`, clipboard copies and `ct submit` include `# Tool: https://github.com/toyuzuko/contest-tools` at the top, after any shebang and encoding declaration. Expansion retains the separate `cplib` credit. The original `main.py` stays unchanged. The comment identifies the tool used to prepare the submission. It does not indicate whether AI generated the solution. When contest rules require prior publication, verify that others can access the code and its publication date.
 
 #### Expansion options
 
@@ -243,7 +245,7 @@ ct test --strip-comments
 ct test --include-original --strip-comments
 ```
 
-- `--no-expand` tests and copies the original script without creating or updating `submit.py`. Add `--no-copy` to skip the clipboard.
+- `--no-expand` tests the original script without creating or updating `submit.py`. Clipboard copies include the tool credit and the unexpanded code. Add `--no-copy` to skip the clipboard.
 - `--include-original` includes the entire original source as comments at the top of the expanded file.
 - `--strip-comments` removes comments, docstrings and standalone string literals from the expanded body. It keeps the header and any source included by `--include-original`.
 

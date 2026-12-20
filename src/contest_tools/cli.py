@@ -209,8 +209,7 @@ def copy_to_clipboard(path: Path) -> None:
     pbcopy = shutil.which("pbcopy")
     if pbcopy is None:
         return
-    with path.open("rb") as fh:
-        result = subprocess.run([pbcopy], stdin=fh, check=False)
+    result = subprocess.run([pbcopy], input=records.submission_bytes(path.read_bytes()), check=False)
     if result.returncode != 0:
         print(f"Warning: failed to copy {path.name} to clipboard")
         return
@@ -1351,11 +1350,14 @@ def command_expand(args: argparse.Namespace) -> int:
         shutil.copyfile(script_path, output_path)
         print(f"Copied {script_path.name} to {output_path.name} (no cplib imports found)")
 
-    if output_path.is_file() and safety.generated(script_path.parent, script_path):
+    if output_path.is_file():
+        generated = safety.generated(script_path.parent, script_path)
         data = output_path.read_bytes()
-        if safety.MARKER not in data:
-            output_path.write_bytes(safety.MARKER + b"\n" + data)
-        safety.remember_generated(output_path.parent, output_path)
+        annotated = records.submission_bytes(data, generated=generated)
+        if annotated != data:
+            output_path.write_bytes(annotated)
+        if generated:
+            safety.remember_generated(output_path.parent, output_path)
     if args.copy:
         safety.guard_script(args, script_path.parent, script_path)
         copy_to_clipboard(output_path)

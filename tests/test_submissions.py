@@ -44,7 +44,7 @@ def test_ahc_explicit_task_controls_script_and_submission(tmp_path, monkeypatch,
         return 0
 
     def submit(cmd, *, cwd):
-        assert Path(cmd[-1]).read_bytes() == (target / script).read_bytes()
+        assert Path(cmd[-1]).read_bytes() == b"# Tool: https://github.com/toyuzuko/contest-tools\n" + (target / script).read_bytes()
         sent.append((cmd[-2], cwd / Path(cmd[-1]).name))
         return "https://atcoder.jp/contests/ahc002/submissions/12"
 
