@@ -285,10 +285,19 @@ Set `CPLIB_EXPANDER` to an executable file. Relative paths resolve from the dire
 - `ct random init`
   - create random-test helper files on demand
 - `ct random test`
-  - run `tester.py`, optionally overriding its config from the CLI
+  - read `tester.py` CONFIG and call cplib’s `Tester.run_report` with CLI overrides
 - `ct random` is opt-in
 
-The default `tester.py` exits with 0 when all cases pass and 1 on failure. Existing files are preserved. In older templates, replace `run_tester(**CONFIG)` with `raise SystemExit(0 if run_tester(**CONFIG) else 1)`.
+```bash
+ct random test --solution alternative.py --cases 50 --seeds 1,2,3 --log-format both
+ct random test --mode stress --cases 10 --seed 42
+ct random test --case-seed 123
+ct random replay 1
+ct random shrink 1
+ct random promote 1
+```
+
+`--mode random` uses the reference solver. `--mode cases` runs files in `cases/`. Stress mode calls `generate_max_testcase()` when present and falls back to `generate_testcase()`. Stress runs without a validator and timing-only `ct bench` runs show `UNCHECKED`. Set helper time limits in seconds with `--generator-timeout`, `--reference-timeout` or `--judge-timeout`. Shrinking requires `generator.is_valid_input`, `naive.solve` and expected output. Interactive failures support replay only. Run custom launchers directly with `ct random test my_tester.py` without overrides.
 
 ### `ct main`
 
@@ -322,6 +331,63 @@ The default `tester.py` exits with 0 when all cases pass and 1 on failure. Exist
 
 - `ct doctor`
   - check workspace, `cplib`, `oj`, expander, and template configuration
+
+### Local cplib tests
+
+Plain `ct test` still uses `oj`. Use `--backend cplib` or the options below to select the sibling cplib checkout with `Tester.run_report` and `tools.benchmark`. Download and submission still use `oj`.
+
+```bash
+ct test --backend cplib --samples-only
+ct test --compare unordered_lines
+ct test --compare numeric --abs-tol 1e-6 --rel-tol 1e-6
+ct test --judge judge.py --judge-timeout 3
+ct test --interactive --cases 100 --seed 42
+```
+
+- Compare `test/*.in` and paired outputs using `tokens` (default), `exact`, `numeric`, `unordered_tokens`, `unordered_lines` or `custom`. Unordered comparisons preserve multiplicity. Use a checker for constructions with distinct valid solutions.
+- `--judge FILE` selects a Python module with `is_accepted(input_data, output, expected)`. Without an expected output, supply `is_valid(input_data, output)`. An `UNCHECKED` result fails both `ct test` and preflight.
+- `--interactive` loads `InteractiveJudge` from `interactive_judge.py` or `judge.py`. Provide an initial string `init_input`, a method `next_input(line)` returning a string, and flags `finished` and `accepted`. Optional `query_count` and `query_limit` enable query statistics and `QLE`. For standalone executables use the existing oj flags `--interactive-judge` or `--judge-command`.
+- For interactive and random runs, `--seeds 1,2,3` runs the requested count per seed. `--case-seed 123` selects a single independent case. See `.ct-local/failures/<number>/dialogue.json` for recorded exchanges. `ct random replay 1` reruns the interaction from its seed.
+
+### Special judges for multiple valid outputs
+
+To keep an existing solution, open a finished contest with `ct shell abc488 --practice` and enter these commands one at a time.
+
+```text
+task B
+ai judge --allow-ai
+test ai.main.py --no-copy
+```
+
+Confirm generation with `ALLOW-AI-CODEGEN`. Outside the shell, run `ct ai judge --practice --allow-ai` and `ct test ai.main.py --practice --no-copy` in the task directory. Neither command submits.
+
+- `ai judge` generates `spj.py` using the statement alone. Replacing an existing checker requires `--force`. Failed validation preserves the old file.
+- After static checks, the checker must accept official sample answers and recognized documented alternatives, and reject malformed output and extra tokens. Each checker invocation has a five-second timeout. These probes cannot establish correctness. Generated code does not run in a full sandbox.
+- `ct test` automatically uses the validated checker recorded in `.ct-local/judge.json` and stops if the checker, statements or samples changed. Use `--no-auto-judge` to skip it. Explicit `--judge-command`, `--interactive-judge` and `--error` take priority. Testing never contacts an AI provider. AI-generated files still require an authorized mode.
+
+The offline Japanese and English statement scan flags likely multiple-output mismatches as `JUDGE_REQUIRED`. During `ct ai solve --test`, including batch runs, a special-judge directive triggers immediate checker preparation. Otherwise, on an ordinary local WA, the verification model receives the statement and the tail of the test log to classify the output specification before rewriting the solution.
+
+- **YES** generates and validates a checker, then retests the same solution without using another solution attempt.
+- **NO** keeps the normal comparator and allows a solution retry within the configured budget.
+- **UNKNOWN**, invalid responses or a NO conflicting with statement hints stop with `JUDGE_UNCERTAIN` and preserve the solution.
+
+Rejection by a verified checker allows solution retries. Failed checker validation, crashes and timeouts report `JUDGE_ERROR`. Use `ct board` to inspect recent local results. This diagnostic does not reinterpret official submission verdicts.
+
+### Independent test helpers
+
+Choose the appropriate commands inside a finished practice task. In `ct shell abc488/B --practice`, omit the leading `ct` and `--practice`. Confirm each generation with `ALLOW-AI-CODEGEN`.
+
+```bash
+ct ai judge --interactive --practice --allow-ai
+ct ai tester --practice --allow-ai
+ct ai solve --test --practice --allow-ai --random-cases 30 --seeds 0,1,2
+ct ai solve --all --test --practice --allow-ai --interactive-cases 20 --judge-provider omlx --judge-model MODEL
+```
+
+- `ai tester` generates `generator.py` and `naive.py` and supplies missing `tester.py` and `judge.py` templates. Use `ai generator` or `ai naive` individually. Replacement requires `--force`. Smoke checks exercise generated inputs and validators, small samples for reference solvers, and malformed queries for interactive judges. These checks cannot prove correctness or fully sandbox generated code.
+- `ai solve --test` uses statement cues and generated directives for tolerance, unordered comparisons, special judging or interaction. `--random-cases N` adds differential tests after samples and generates missing helpers. Existing implementations are reused. Edit stock placeholders first or replace them explicitly. Interactive tasks use `--interactive-cases`, then `--random-cases`, then one case. The same options apply to `new --ai-solve-all --test`.
+- Set `judge_provider` and `judge_model` under `[ai]` to override the solver model for diagnosis and helper generation. Override them per solve with `--judge-provider` and `--judge-model`, or with `--provider` and `--model` on standalone helper commands. The checker prompt omits solution code. Diagnosis and retries can send test input, output and error details.
+- `GENERATOR_ERROR`, `REFERENCE_ERROR` and `JUDGE_ERROR` preserve the solution. Only the failing, unmodified generated helper is eligible for regeneration within `[ai].max_attempts`. Manual helpers are preserved. Ordinary tests, replays and benchmarks make no provider calls. Running generated files still requires a permitted mode.
 
 ## AI Solution Generation
 

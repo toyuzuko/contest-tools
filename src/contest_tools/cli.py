@@ -13,22 +13,22 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from contest_tools import bench, cases, practice, records, safety
+from contest_tools import ai_helpers, bench, cases, judging, practice, records, safety, testing
 from contest_tools.ai import (
     AI_PROVIDERS,
     AITestDirective,
+    DIAGNOSIS_SYSTEM,
     EXECUTION_CONFIRMATION,
     SUBMISSION_CONFIRMATION,
     SYSTEM_PROMPT,
     add_generated_code_metadata,
-    build_auxiliary_judge_prompt,
     build_execution_confirmation_message,
     build_problem_prompt,
     build_retry_prompt,
@@ -44,7 +44,6 @@ from contest_tools.ai import (
     require_exact_confirmation,
     resolve_provider,
     resolve_provider_and_model,
-    validate_auxiliary_code,
     validate_generated_code,
 )
 from contest_tools.atcoder import fetch_contest_metadata, fetch_task_statements
@@ -386,6 +385,7 @@ def _build_ai_batch_task_dirs(contest_dir: Path) -> list[Path]:
 
 def _run_ai_batch_for_tasks(
     *,
+    helper_options: dict,
     mode: str,
     contest_id: str,
     task_dirs: list[Path],
@@ -427,7 +427,7 @@ def _run_ai_batch_for_tasks(
                 index=index,
                 task_dir=task_dir,
                 mode=mode,
-                mode_label="/".join(mode_parts),
+                mode_label="/".join(mode_parts), helper_options=helper_options,
                 provider=provider,
                 model=model,
                 output=output,
@@ -468,7 +468,7 @@ def _run_ai_batch_for_tasks(
                         index=index,
                         task_dir=task_dir,
                         mode=mode,
-                        mode_label="/".join(mode_parts),
+                        mode_label="/".join(mode_parts), helper_options=helper_options,
                         provider=provider,
                         model=model,
                         output=output,
@@ -662,6 +662,7 @@ def _build_ai_batch_args(
 
 def _run_ai_batch_task(
     *,
+    helper_options: dict,
     index: int,
     task_dir: Path,
     mode: str,
@@ -735,6 +736,7 @@ def _run_ai_batch_task(
                     submit_dry_run=submit_dry_run,
                     parallel=1,
                 )
+                vars(ai_args).update(helper_options)
                 try:
                     result = command_ai_solve(ai_args)
                     if result != 0:
@@ -791,6 +793,7 @@ def command_new(args: argparse.Namespace) -> int:
     failed_tasks: list[tuple[str, str]] = []
     result = 0
     if args.ai_solve_all:
+        _validate_ai_tests(args)
         require_ai_execution_flag(args.allow_ai)
         if not args.statements:
             raise SystemExit("`ct new --ai-solve-all` requires statements to be enabled")
@@ -888,6 +891,7 @@ def command_new(args: argparse.Namespace) -> int:
                 option_name="--ai-confirm-submit-all",
             )
         result, failed_tasks = _run_ai_batch_for_tasks(
+            helper_options=_helper_options(args),
             mode=mode,
             contest_id=contest_id,
             task_dirs=[task_dir for task_dir, _task_url in created_tasks],
@@ -997,41 +1001,31 @@ def command_random_test(args: argparse.Namespace) -> int:
     if not tester_path.is_file():
         raise SystemExit(f"random test runner not found: {tester_path}; run `ct random init` first")
 
-    overrides: dict[str, object] = {}
-    if args.cases is not None:
-        overrides["num_of_cases"] = args.cases
-    if args.seed is not None:
-        overrides["random_seed"] = args.seed
-    if args.timeout is not None:
-        overrides["timeout"] = args.timeout
-    if args.verbose:
-        overrides["verbose"] = True
-    if args.stop_on_failure:
-        overrides["stop_on_failure"] = True
-    if args.naive_script:
-        overrides["naive_script"] = True
-
-    previous = cases.log_files(tester_path.parent)
-    if (tester_path.parent / "main.py").exists():
-        safety.guard_script(args, tester_path.parent, tester_path.parent / "main.py")
-    if not overrides:
-        try:
+    safety.guard_script(args, task_dir, tester_path)
+    options = testing.overrides(args)
+    with chdir(tester_path.parent):
+        # Keep the entry point for custom launchers that do not expose CONFIG.
+        if not options and args.case_seed is None and (
+            args.script or not re.search(r"(?m)^CONFIG\b", tester_path.read_text(encoding="utf-8"))
+        ):
+            for name in ("main.py", "judge.py", "generator.py", "naive.py"):
+                if Path(name).exists():
+                    safety.guard_script(args, task_dir, Path(name))
             run_checked([sys.executable, tester_path.name], cwd=tester_path.parent)
-        finally:
-            cases.collect(tester_path.parent, previous, cases.configured_seed(tester_path))
-        return 0
-
-    from cplib.tools.tester import run_tester
-
-    config = load_tester_config(tester_path)
-    config.update(overrides)
-    prev_cwd = Path.cwd()
-    try:
-        os.chdir(tester_path.parent)
-        return 0 if run_tester(**config) else 1
-    finally:
-        os.chdir(prev_cwd)
-        cases.collect(tester_path.parent, previous, config.get("random_seed", 0))
+            return 0
+        config = load_tester_config(tester_path)
+        config.update(options)
+        if args.interactive and not args.judge and (task_dir / "interactive_judge.py").is_file():
+            config["judge"] = "interactive_judge.py"
+        if args.tester_mode:
+            config["interactive"] = False
+        if (args.auto_judge and not args.judge and not args.compare and not config.get("interactive")
+                and config.get("mode", "random") == "random" and config.get("comparison", "auto") == "auto"
+                and config.get("judge", "judge.py") == "judge.py"
+                and judging.saved_mode(task_dir, args) == "special_judge"):
+            config["use_spj"] = True
+        testing.run(tester_path.parent, args, config, verify=False, save=True)
+    return 0
 
 
 def command_random(args: argparse.Namespace) -> int:
@@ -1057,9 +1051,12 @@ def command_doctor(_: argparse.Namespace) -> int:
             checks.append(("workspace", False, str(exc)))
 
     try:
-        import cplib  # noqa: F401
+        from cplib.tools.benchmark import benchmark  # noqa: F401
+        from cplib.tools.tester import Tester
 
-        checks.append(("cplib", True, "import ok"))
+        if not hasattr(Tester, "run_report"):
+            raise ImportError("Update ../cplib for Tester.run_report")
+        checks.append(("cplib", True, "import ok (structured tester and benchmark)"))
     except Exception as exc:  # pragma: no cover - diagnostic path
         checks.append(("cplib", False, f"import failed: {exc}"))
 
@@ -2039,6 +2036,7 @@ def run_single_case(path: Path, options: argparse.Namespace) -> int:
 
 def command_test(args: argparse.Namespace) -> int:
     if getattr(args, "on_save", False):
+        testing.use_cplib(args)
         if args.no_expand and (args.include_original or args.strip_comments):
             raise SystemExit("--no-expand cannot be combined with expansion flags")
         if not Path(args.script).is_file():
@@ -2070,6 +2068,7 @@ def command_test(args: argparse.Namespace) -> int:
         raise SystemExit(f"script not found: {script_path}")
 
     if ahc_mode:
+        testing.use_cplib(args)
         ahc_args = argparse.Namespace(
             mode=safety.mode_for(args, script_path.parent.parent),
             script=args.script,
@@ -2107,6 +2106,41 @@ def command_test(args: argparse.Namespace) -> int:
 
     task_dir = script_path.parent
     safety.guard_script(args, task_dir, script_path)
+    # Watchers reuse their arguments. Re-read the local state on every save.
+    args = argparse.Namespace(**vars(args))
+    default_comparison = not any(
+        getattr(args, key, None) is not None
+        for key in ("judge_command", "interactive_judge", "error", "compare", "judge", "abs_tol", "rel_tol")
+    )
+    if default_comparison and getattr(args, "auto_judge", True):
+        saved = judging.saved_mode(task_dir, args)
+        if saved == "interactive":
+            args.interactive = True
+            args.judge = "interactive_judge.py"
+        elif saved == "special_judge" and not getattr(args, "interactive", False):
+            if testing.use_cplib(args):
+                args.use_spj = True
+            else:
+                args.judge_command = judging.saved_command(task_dir, args)
+            print("Using saved special judge: spj.py")
+        elif not saved and safety.generated(task_dir, script_path) and not getattr(args, "interactive", False):
+            directive, _ = extract_ai_test_directive(script_path.read_text(encoding="utf-8"))
+            if directive.mode in ("unordered_tokens", "unordered_lines"):
+                args.compare = directive.mode
+            elif directive.mode == "float":
+                args.error = directive.error
+            elif directive.mode == "interactive":
+                args.interactive = True
+            elif directive.mode == "special_judge":
+                raise SystemExit("JUDGE_REQUIRED: generate spj.py or specify --judge-command")
+    use_cplib = testing.use_cplib(args)
+    suspected = (default_comparison and not args.judge_command and not getattr(args, "interactive", False)
+                 and not getattr(args, "judge", None) and getattr(args, "compare", None) in (None, "tokens", "exact")
+                 and judging.multiple_outputs(task_dir))
+    if suspected:
+        print("Multiple outputs may be valid. A sample mismatch alone does not prove WA.")
+    if (task_dir / args.output).resolve().name in (*ai_helpers.FILES.values(), "tester.py", "judge.py"):
+        raise SystemExit("Expansion output cannot replace a judge or test helper")
     args.original = script_path
     script_to_test = _prepare_test_script(args, script_path)
     for judge in (args.interactive_judge, args.judge_command):
@@ -2114,7 +2148,9 @@ def command_test(args: argparse.Namespace) -> int:
             for token in shlex.split(judge):
                 if token.endswith(".py") and (task_dir / token).is_file():
                     safety.guard_script(args, task_dir, task_dir / token)
-    if args.interactive_judge is not None:
+    if use_cplib:
+        cmd = []
+    elif args.interactive_judge is not None:
         cmd = [
             sys.executable,
             "-m",
@@ -2141,15 +2177,41 @@ def command_test(args: argparse.Namespace) -> int:
         if args.judge_command is not None:
             cmd.extend(["--judge-command", args.judge_command])
 
-    cmd.extend(cases.select_tests(task_dir, args))
-    suite = "interactive" if args.interactive_judge else getattr(args, "suite", "all")
+    if not use_cplib:
+        cmd.extend(cases.select_tests(task_dir, args))
+    suite = "interactive" if args.interactive_judge or getattr(args, "interactive", False) else getattr(args, "suite", "all")
     record = records.test_record(task_dir, script_path, script_to_test, suite)
+    if getattr(args, "use_spj", False):
+        record["spj_hash"] = safety.digest((task_dir / "spj.py").read_bytes())
+    if args.judge_command:
+        record["judge"] = "special_judge"
+        if "spj.py" in shlex.split(args.judge_command) and (task_dir / "spj.py").is_file():
+            record["spj_hash"] = safety.digest((task_dir / "spj.py").read_bytes())
     try:
-        run_checked_live(cmd, cwd=script_to_test.parent)
-    except (subprocess.CalledProcessError, KeyboardInterrupt):
+        if use_cplib:
+            record["backend"] = "cplib"
+            if getattr(args, "interactive", False) or getattr(args, "judge", None) or getattr(args, "compare", None) == "custom":
+                name = getattr(args, "judge", None) or ("interactive_judge.py" if getattr(args, "interactive", False) and (task_dir / "interactive_judge.py").exists() else "judge.py")
+                if (task_dir / name).is_file():
+                    record["checker"] = name
+                    record["checker_hash"] = safety.digest((task_dir / name).read_bytes())
+            record["counts"] = testing.fixed_or_interactive(task_dir, script_to_test, args)
+        else:
+            run_checked_live(cmd, cwd=script_to_test.parent)
+    except subprocess.CalledProcessError as exc:
+        record["result"] = getattr(exc, "verdict", None) or judging.failure(exc.output or "", suspected=suspected)
+        if suspected and record["result"] == "WA":
+            record["result"] = "JUDGE_REQUIRED"
+        if record["result"] == "JUDGE_REQUIRED":
+            print("JUDGE_REQUIRED: check the output rules. Use --judge-command or, when permitted, ct ai judge.")
+        elif record["result"] == "JUDGE_ERROR":
+            print("JUDGE_ERROR: checker crashed or timed out. No verdict on the solution.")
         records.record_result(task_dir, record, False)
         raise
-    if record["sha256"] != safety.digest(script_to_test.read_bytes()) or record["source_hash"] != safety.digest(script_path.read_bytes()):
+    except (KeyboardInterrupt, SystemExit):
+        records.record_result(task_dir, record, False)
+        raise
+    if record["sha256"] != safety.digest(script_to_test.read_bytes()) or record["source_hash"] != safety.digest(script_path.read_bytes()) or records.checker_changed(task_dir, record):
         records.record_result(task_dir, record, False)
         raise SystemExit("File changed during test. Retest before submitting.")
     records.record_result(task_dir, record, True)
@@ -2277,7 +2339,174 @@ def command_ai_prompt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _helper_options(args):
+    return {name: getattr(args, name, None) for name in (
+        "judge_provider", "judge_model", "random_cases", "seeds", "interactive_cases", "judge_timeout"
+    )}
+
+
+def _validate_ai_tests(args):
+    for key in ("random_cases", "interactive_cases"):
+        if (count := getattr(args, key, None)) is not None and count < 1:
+            raise SystemExit("test case counts must be positive")
+    if getattr(args, "judge_timeout", None) is not None and args.judge_timeout <= 0:
+        raise SystemExit("--judge-timeout must be positive")
+    if any(getattr(args, key, None) is not None for key in ("random_cases", "seeds", "interactive_cases", "judge_timeout")):
+        if not (args.test or args.submit):
+            raise SystemExit("extra verification requires --test")
+
+
+def command_ai_judge(args: argparse.Namespace) -> int:
+    task = require_task_dir(Path.cwd(), args.task_dir)
+    require_ai_execution_flag(args.allow_ai)
+    mode = safety.mode_for(args, task.parent)
+    safety.require_ai(task.parent, mode)
+    config = load_ai_config(require_workspace_root(task, None))
+    provider, model = ai_helpers.judge_model(config, args)
+    kind = args.ai_command
+    if kind == "judge":
+        interactive = args.interactive or judging.classify(task, AITestDirective()).mode == "interactive"
+        kind = "interactive" if interactive else "special_judge"
+    require_exact_confirmation(
+        f"Generate and validate {kind} for {task.parent.name}/{task.name} with {provider} ({model})."
+        + (" Replace existing helper files after validation." if args.force else ""),
+        EXECUTION_CONFIRMATION,
+        provided=args.confirm_execute,
+        option_name="--confirm-execute",
+    )
+    ai_helpers.prepare(task, kind, mode=mode, provider=provider, model=model, config=config,
+                       request=generate_solution, force=args.force)
+    return 0
+
+
+def _diagnose_comparison(task, mode, feedback, *, provider, model, config):
+    print("Checking whether the output specification permits multiple answers...")
+    safety.require_ai(task.parent, mode)
+    response = generate_solution(
+        provider=provider, model=model, config=config, system=DIAGNOSIS_SYSTEM,
+        prompt=judging.diagnosis_prompt(task, feedback),
+    )
+    answer = response.text.strip().upper()
+    if response.timed_out or answer not in ("YES", "NO") or (answer == "NO" and judging.multiple_outputs(task)):
+        answer = "UNKNOWN"
+    print(f"Needs a special judge: {answer}")
+    return answer
+
+
+def _test_ai_solution(args, test_args, task, helper, *, diagnosed):
+    """Retry a changed comparison on the same solution, even on the final solution attempt."""
+    def verify():
+        local = test_args
+        if test_args.judge_command and getattr(args, "judge_timeout", None) is not None:
+            # The generated checker also exposes a cplib adapter with a callback deadline.
+            local = argparse.Namespace(**vars(test_args))
+            local.judge_command = None
+            local.backend = "cplib"
+            local.judge_timeout = args.judge_timeout
+        command_test(local)
+        count = getattr(args, "random_cases", None)
+        if count and not test_args.interactive:
+            _verify_ai_random(args, test_args, task, helper, count)
+
+    try:
+        verify()
+        return
+    except subprocess.CalledProcessError as exc:
+        feedback = exc.output or ""
+        status = getattr(exc, "verdict", None) or judging.failure(feedback)
+        if (status != "WA" or diagnosed or test_args.judge_command or test_args.error
+                or test_args.interactive_judge or test_args.interactive or test_args.compare):
+            raise
+        try:
+            answer = _diagnose_comparison(
+                task, test_args.mode, feedback, provider=helper["provider"],
+                model=helper["model"], config=helper["config"],
+            )
+        except SystemExit:
+            judging.mark_failure(task, "JUDGE_UNCERTAIN")
+            raise
+        if answer == "NO":
+            raise
+
+    if answer == "UNKNOWN":
+        judging.mark_failure(task, "JUDGE_UNCERTAIN")
+        raise SystemExit("JUDGE_UNCERTAIN: inspect the output rules. Solution preserved.")
+    print("JUDGE_REQUIRED: keeping the solution and generating a special judge")
+    judging.mark_failure(task, "JUDGE_REQUIRED")
+    try:
+        ai_helpers.prepare(task, "special_judge", **helper)
+    except SystemExit:
+        judging.mark_failure(task, "JUDGE_ERROR")
+        raise
+    test_args.judge_command = judging.saved_command(task, test_args)
+    print("Rechecking the unchanged solution with spj.py")
+    verify()
+
+
+def _verify_ai_random(args, test_args, task, helper, count):
+    record = safety.read_state(task / ".ct-local/test.json")
+    # Keep the whole verification incomplete until the requested random tests pass.
+    if record:
+        record["result"] = "INCOMPLETE"
+        records.record_result(task, record, False)
+    try:
+        ai_helpers.prepare(task, "tester", missing_only=True, **helper)
+        solution = Path(test_args.script)
+        if has_cplib_imports(solution):
+            solution = task / test_args.output
+        config = dict(
+            solution=str(solution), num_of_cases=count, stop_on_failure=True,
+            timeout=test_args.timeout, independent_case_seeds=True,
+            log_format="json", log_dir=".ct-local/random", comparison=test_args.compare or "tokens",
+            judge_timeout=getattr(args, "judge_timeout", None),
+        )
+        if test_args.error:
+            config.update(comparison="numeric", abs_tol=float(test_args.error), rel_tol=float(test_args.error))
+        if test_args.judge_command:
+            config["use_spj"] = True
+        options = argparse.Namespace(mode=helper["mode"], seeds=getattr(args, "seeds", None))
+        print(f"Checking {count} random cases per seed")
+        counts = testing.run(task, options, config, save=True)
+        if record and (
+            record["sha256"] != safety.digest(solution.read_bytes())
+            or record["source_hash"] != safety.digest(Path(test_args.script).read_bytes())
+            or records.checker_changed(task, record)
+        ):
+            raise SystemExit("File changed during random tests. Retest before submitting.")
+    except (testing.TestFailure, SystemExit) as exc:
+        if record:
+            status = next((name for name in testing.HELPER_ERRORS if str(exc).startswith(name)), "FAIL")
+            record["result"] = getattr(exc, "verdict", status)
+            records.record_result(task, record, False)
+        raise
+    if record:
+        record.pop("result", None)
+        record["random_counts"] = counts
+        records.record_result(task, record, True)
+
+
+def _verify_ai_answer(args, test_args, task, helper, *, diagnosed):
+    """Regenerate only a failing, unmodified generated helper, never a user file."""
+    for attempt in range(helper["config"].max_attempts):
+        safety.require_ai(task.parent, helper["mode"])
+        try:
+            _test_ai_solution(args, test_args, task, helper, diagnosed=diagnosed)
+            return
+        except subprocess.CalledProcessError as exc:
+            status = getattr(exc, "verdict", None) or judging.failure(exc.output or "")
+            kind = {"GENERATOR_ERROR": "generator", "REFERENCE_ERROR": "naive",
+                    "JUDGE_ERROR": "interactive" if test_args.interactive else "special_judge"}.get(status)
+            if not kind or attempt + 1 >= helper["config"].max_attempts:
+                raise
+            path = task / ai_helpers.FILES[kind]
+            if not ai_helpers.generated_here(task, path):
+                raise
+            print(f"{status}: retrying {path.name} with the same solution")
+            ai_helpers.prepare(task, kind, force=True, feedback=exc.output or "", **helper)
+
+
 def command_ai_solve(args: argparse.Namespace) -> int:
+    _validate_ai_tests(args)
     if getattr(args, "all", False):
         require_ai_execution_flag(args.allow_ai)
         contest_dir = require_contest_dir(Path.cwd(), getattr(args, "contest_dir", None))
@@ -2320,6 +2549,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
             )
 
         result, _failed_tasks = _run_ai_batch_for_tasks(
+            helper_options=_helper_options(args),
             mode=mode,
             contest_id=contest_id,
             task_dirs=task_dirs,
@@ -2360,13 +2590,16 @@ def command_ai_solve(args: argparse.Namespace) -> int:
     mode = safety.mode_for(args, contest_dir)
     safety.require_ai(contest_dir, mode)
     provider, model = resolve_provider_and_model(config, provider=args.provider, model=args.model)
+    judge_provider, judge_model = provider, model
+    if args.test or args.submit:
+        judge_provider, judge_model = ai_helpers.judge_model(config, args, (provider, model))
     require_exact_confirmation(
         build_execution_confirmation_message(
             contest_id=contest_dir.name,
             task_name=task_dir.name,
             provider=provider,
             model=model,
-        ),
+        ) + (f"\nVerification: {judge_provider} / {judge_model}" if args.test or args.submit else ""),
         EXECUTION_CONFIRMATION,
         provided=args.confirm_execute,
         option_name="--confirm-execute",
@@ -2376,7 +2609,11 @@ def command_ai_solve(args: argparse.Namespace) -> int:
     output_path = (task_dir / output_name).resolve()
     if output_path.parent != task_dir:
         raise SystemExit("AI output must be inside the selected task")
+    if output_path.name in (*ai_helpers.FILES.values(), "tester.py", "judge.py"):
+        raise SystemExit("AI output cannot replace a judge")
     prompt = build_problem_prompt(task_dir)
+    if judging.multiple_outputs(task_dir):
+        prompt += "\nMultiple correct outputs may exist. Check the output rules and declare mode: special_judge if needed.\n"
     if args.submit:
         if not args.allow_ai_submit:
             raise SystemExit("AI submission requires --allow-ai-submit")
@@ -2399,6 +2636,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
         )
 
     total_submission_attempts = config.max_submission_attempts if args.retry_on_verdict else 1
+    diagnosed = False
     for submission_attempt in range(1, total_submission_attempts + 1):
         test_failed_exc: subprocess.CalledProcessError | None = None
         test_directive = AITestDirective()
@@ -2416,6 +2654,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
             )
             safety.require_ai(contest_dir, mode)
             response = generate_solution(provider=provider, model=model, prompt=prompt, config=config)
+            safety.require_ai(contest_dir, mode)
             print("Received AI response")
             if response.timed_out:
                 if attempt >= config.max_attempts:
@@ -2434,6 +2673,7 @@ def command_ai_solve(args: argparse.Namespace) -> int:
                 )
                 continue
             directive, plain_source = extract_ai_test_directive(extract_code(response.text))
+            directive = judging.classify(task_dir, directive)
             source = add_generated_code_metadata(
                 plain_source,
                 provider=provider,
@@ -2467,40 +2707,32 @@ def command_ai_solve(args: argparse.Namespace) -> int:
             print(f"Generated AI solution: {output_path}")
             test_directive = directive
 
-            if args.test or args.submit:
-                if directive.mode == "special_judge":
-                    _generate_ai_auxiliary_file(
-                        contest_mode=mode,
-                        task_dir=task_dir,
-                        path=task_dir / "spj.py",
-                        mode="special_judge",
-                        provider=provider,
-                        model=model,
-                        config=config,
-                        solution_source=plain_source,
-                    )
-                elif directive.mode == "interactive":
-                    _generate_ai_auxiliary_file(
-                        contest_mode=mode,
-                        task_dir=task_dir,
-                        path=task_dir / "interactive_judge.py",
-                        mode="interactive",
-                        provider=provider,
-                        model=model,
-                        config=config,
-                        solution_source=plain_source,
-                    )
-
             if not args.test and not args.submit:
                 return 0
 
+            helper = dict(mode=mode, provider=judge_provider, model=judge_model, config=config, request=generate_solution)
+            saved = judging.saved_mode(task_dir, args) if not args.error else None
+            kind = saved or directive.mode
+            if kind == "interactive" and args.error:
+                raise SystemExit("Interactive problems do not support --error")
+            if kind in ("special_judge", "interactive") and not saved and not args.error:
+                ai_helpers.prepare(task_dir, kind, **helper)
+            interactive = kind == "interactive"
+            comparison = kind if kind in ("unordered_tokens", "unordered_lines") else None
+            print(f"Verification mode: {kind}")
             test_args = argparse.Namespace(
                 mode=mode,
                 script=str(output_path),
-                error=args.error or test_directive.error,
+                error=args.error or (test_directive.error if kind == "float" else None),
                 timeout=args.timeout,
-                judge_command=(f"{sys.executable} spj.py" if test_directive.mode == "special_judge" else None),
-                interactive_judge=(f"{sys.executable} interactive_judge.py" if test_directive.mode == "interactive" else None),
+                judge_command=judging.saved_command(task_dir, args) if kind == "special_judge" and not args.error else None,
+                interactive_judge=None,
+                interactive=interactive,
+                judge="interactive_judge.py" if interactive else None,
+                judge_timeout=getattr(args, "judge_timeout", None) if interactive else None,
+                cases=(getattr(args, "interactive_cases", None) or getattr(args, "random_cases", None)) if interactive else None,
+                seeds=getattr(args, "seeds", None) if interactive else None,
+                compare=comparison,
                 output=args.expand_output,
                 no_expand=False,
                 include_original=False,
@@ -2520,14 +2752,19 @@ def command_ai_solve(args: argparse.Namespace) -> int:
                 submit_dry_run=False,
             )
             try:
-                command_test(test_args)
+                _verify_ai_answer(args, test_args, task_dir, helper, diagnosed=diagnosed)
                 test_failed_exc = None
                 break
             except subprocess.CalledProcessError as exc:
                 test_failed_exc = exc
+                result = getattr(exc, "verdict", None) or judging.failure(exc.output or "")
+                if result in (*testing.HELPER_ERRORS, "UNCHECKED"):
+                    raise SystemExit(f"{result}: verification stopped. Solution preserved.") from None
+                if result == "WA" and not (test_args.error or test_args.interactive_judge or test_args.judge_command):
+                    diagnosed = True
                 if attempt >= config.max_attempts:
                     raise
-                print("Sample tests failed; regenerating with test feedback")
+                print(f"{result}: regenerating solution with test feedback")
                 prompt = build_retry_prompt(
                     build_problem_prompt(task_dir),
                     previous_code=source,
@@ -2614,56 +2851,6 @@ def _watch_submission_until_final(task_dir: Path, latest_state: dict[str, object
         if bool(status_data.get("finished")) or is_final_submission_status(current_status):
             return status_data
         time.sleep(interval)
-
-
-def _generate_ai_auxiliary_file(
-    *,
-    contest_mode: str,
-    task_dir: Path,
-    path: Path,
-    mode: str,
-    provider: str,
-    model: str,
-    config,
-    solution_source: str,
-) -> None:
-    prompt = build_auxiliary_judge_prompt(task_dir, solution_source=solution_source, mode=mode)
-    for attempt in range(1, config.max_attempts + 1):
-        safety.require_ai(task_dir.parent, contest_mode)
-        response = generate_solution(provider=provider, model=model, prompt=prompt, config=config)
-        if response.timed_out:
-            if attempt >= config.max_attempts:
-                raise SystemExit(f"AI generation timed out before producing {path.name}")
-            prompt = build_retry_prompt(
-                build_auxiliary_judge_prompt(task_dir, solution_source=solution_source, mode=mode),
-                previous_code=response.text,
-                feedback="The previous auxiliary judge generation timed out. Keep the script concise.",
-                attempt=attempt,
-                failure_label="auxiliary generation timeout",
-            )
-            continue
-
-        auxiliary_source = extract_code(response.text)
-        issues = validate_auxiliary_code(auxiliary_source)
-        if issues:
-            if attempt >= config.max_attempts:
-                raise SystemExit(f"generated {path.name} failed safety checks:\n- " + "\n- ".join(issues))
-            prompt = build_retry_prompt(
-                build_auxiliary_judge_prompt(task_dir, solution_source=solution_source, mode=mode),
-                previous_code=auxiliary_source,
-                feedback="\n".join(f"- {issue}" for issue in issues),
-                attempt=attempt,
-                failure_label="auxiliary safety checks",
-            )
-            continue
-
-        path.write_text(auxiliary_source, encoding="utf-8")
-        safety.remember_generated(task_dir, path)
-        path.chmod(0o755)
-        print(f"Generated AI auxiliary file: {path}")
-        return
-
-    raise SystemExit(f"failed to generate {path.name}")
 
 
 def command_status(args: argparse.Namespace) -> int:
@@ -2760,8 +2947,13 @@ def build_parser() -> argparse.ArgumentParser:
     random_parser.add_argument("script", nargs="?")
     random_parser.add_argument("--task-dir")
     random_parser.add_argument("--force", action="store_true")
-    random_parser.add_argument("--cases", type=int)
-    random_parser.add_argument("--seed", type=int)
+    testing.add_options(random_parser)
+    random_parser.add_argument("--mode", dest="tester_mode", choices=["random", "stress", "cases"])
+    random_parser.add_argument("--solution")
+    random_parser.add_argument("--no-auto-judge", dest="auto_judge", action="store_false")
+    random_parser.add_argument("--generator-timeout", type=float)
+    random_parser.add_argument("--reference-timeout", type=float)
+    random_parser.add_argument("--independent-case-seeds", action="store_true")
     random_parser.add_argument("--timeout", type=float)
     random_parser.add_argument("--verbose", action="store_true")
     random_parser.add_argument("--stop-on-failure", action="store_true")
@@ -2867,6 +3059,24 @@ def build_parser() -> argparse.ArgumentParser:
     ai_prompt_parser.add_argument("--task-dir")
     ai_prompt_parser.set_defaults(func=command_ai_prompt)
 
+    for kind, description in (
+        ("judge", "generate and validate a special or interactive judge"),
+        ("generator", "generate a random input generator and validator"),
+        ("naive", "generate a small-case reference solver"),
+        ("tester", "prepare random tests with a generator and reference solver"),
+    ):
+        helper = ai_subparsers.add_parser(kind, help=description)
+        helper.add_argument("--task-dir")
+        helper.add_argument("--provider", choices=AI_PROVIDERS)
+        helper.add_argument("--model")
+        helper.add_argument("--allow-ai", action="store_true")
+        helper.add_argument("--confirm-execute")
+        helper.add_argument("--force", action="store_true", help="replace existing generated targets after validation")
+        if kind == "judge":
+            helper.add_argument("--interactive", action="store_true")
+        safety.add_modes(helper)
+        helper.set_defaults(func=command_ai_judge)
+
     ai_solve_parser = ai_subparsers.add_parser("solve", help="generate a Python solution from the fetched problem statement")
     ai_solve_parser.add_argument("--all", action="store_true")
     ai_solve_parser.add_argument("--contest-dir")
@@ -2942,7 +3152,10 @@ def build_parser() -> argparse.ArgumentParser:
     test_parser.add_argument("-e", "--error")
     test_parser.add_argument("-t", "--timeout", type=float, default=2.0)
     test_parser.add_argument("--judge-command")
+    test_parser.add_argument("--no-auto-judge", dest="auto_judge", action="store_false", help="ignore saved special judge")
     test_parser.add_argument("--interactive-judge")
+    test_parser.add_argument("--backend", choices=["oj", "cplib"])
+    testing.add_options(test_parser)
     test_parser.add_argument("--output", default="submit.py")
     _add_expansion_options(test_parser, allow_skip=True)
     test_parser.add_argument("--copy", action=argparse.BooleanOptionalAction, default=True)
@@ -3020,6 +3233,13 @@ def build_parser() -> argparse.ArgumentParser:
         suite.add_argument("--samples-only", action="store_const", dest="suite", const="samples")
         suite.add_argument("--custom-only", action="store_const", dest="suite", const="custom")
         target.set_defaults(suite="all")
+    for target in (new_parser, ai_solve_parser):
+        target.add_argument("--judge-provider", choices=AI_PROVIDERS)
+        target.add_argument("--judge-model")
+        target.add_argument("--judge-timeout", type=float)
+        target.add_argument("--random-cases", type=int, help="also verify against small random cases per seed")
+        target.add_argument("--interactive-cases", type=int, help="interactive cases per seed")
+        target.add_argument("--seeds", type=testing.seeds)
     for target in (expand_parser, benchmark, case, random_parser, shell_parser, new_parser, ai_solve_parser, open_parser, switch_parser, test_parser, ahc_run_parser, check, submit_parser):
         safety.add_modes(target)
     return parser

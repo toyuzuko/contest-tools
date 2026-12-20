@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import re
-import runpy
 import subprocess
 import sys
 import time
@@ -12,7 +10,7 @@ from contextlib import chdir
 from pathlib import Path
 
 from contest_tools import safety
-from contest_tools.workspace import require_task_dir, write_json
+from contest_tools.workspace import require_task_dir
 
 
 def inputs(task, suite):
@@ -65,7 +63,9 @@ def watch(args, run):
 def add(task, data, expected):
     folder = task / "test"
     folder.mkdir(exist_ok=True)
-    number = 1 + max((int(p.stem[7:]) for p in folder.glob("custom-*.*") if p.stem[7:].isdecimal()), default=0)
+    number = 1 + max(
+        (int(p.stem[7:]) for p in folder.glob("custom-*.*") if p.stem[7:].isdecimal()), default=0
+    )
     path = folder / f"custom-{number:03}.in"
     path.write_text(data)
     path.with_suffix(".out").write_text(expected)
@@ -93,7 +93,9 @@ def command_case(args, *, run):
         add(task, data, expected)
     elif args.action == "list":
         for path in sorted((task / "test").glob("custom-*.in")):
-            print(path.stem[7:], path.name, "paired" if path.with_suffix(".out").exists() else "missing output")
+            print(
+                path.stem[7:], path.name, "paired" if path.with_suffix(".out").exists() else "missing output"
+            )
     else:
         if args.number is None or args.number < 1:
             raise SystemExit("provide a positive custom case number")
@@ -107,49 +109,6 @@ def command_case(args, *, run):
             with chdir(task):
                 return run(path, args)
     return 0
-
-
-def configured_seed(tester):
-    # Don't import a custom tester a second time just to read its seed.
-    try:
-        tree = ast.parse(tester.read_text())
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "CONFIG" for t in node.targets
-            ):
-                if isinstance(node.value, ast.Call):
-                    return next((ast.literal_eval(k.value) for k in node.value.keywords if k.arg == "random_seed"), 0)
-                return ast.literal_eval(node.value).get("random_seed", 0)
-    except (SyntaxError, ValueError, AttributeError):
-        pass
-    return None
-
-
-def log_files(task):
-    return {p: p.stat().st_mtime_ns for p in (task / "log").glob("case_*.log")}
-
-
-def collect(task, previous, seed):
-    for file, mtime in sorted(log_files(task).items()):
-        if previous.get(file) == mtime:
-            continue
-        text = file.read_text()
-        match = re.match(r"Case #(\d+)\nExecution time: .*?\nResult: (WA|RE|TLE)\n", text)
-        if not match:
-            continue
-        case, status = match.groups()
-        root = safety.local(task) / "failures"
-        root.mkdir(exist_ok=True)
-        number = 1 + max((int(p.name) for p in root.iterdir() if p.name.isdecimal()), default=0)
-        folder = root / f"{number:03}"
-        folder.mkdir()
-        (folder / "case.log").write_text(text)
-        write_json(folder / "info.json", dict(seed=seed, case=int(case), status=status))
-        # cplib logs concatenate segments without an extra newline.
-        parts = re.split(r"\[(input|expected|output|error)\]\n", text[match.end() :].removesuffix("\n"))
-        for key, value in zip(parts[1::2], parts[2::2]):
-            (folder / f"{key}.txt").write_text(value)
-        print(f"Saved failure {number} ({status}, seed={seed}, case={case})")
 
 
 def candidates(data):
@@ -169,7 +128,40 @@ def failure(args):
         raise SystemExit("provide the saved failure number")
     folder = task / f".ct-local/failures/{int(args.script):03}"
     info = safety.read_state(folder / "info.json")
-    if not info or not (folder / "input.txt").is_file():
+    if not info:
+        raise SystemExit("Unknown saved failure")
+    from cplib.tools.tester import Tester, TesterError
+    from contest_tools import testing
+
+    config = info.get("replay", {})
+    allowed = {"use_spj", *testing.REPLAY_OPTIONS, *testing.HELPER_PATHS}
+    if (
+        not isinstance(config, dict)
+        or config.keys() - allowed
+        or any(
+            not isinstance(config[key], str)
+            or Path(config[key]).name != config[key]
+            or not config[key].endswith(".py")
+            for key in testing.HELPER_PATHS
+            if key in config
+        )
+    ):
+        raise SystemExit("Invalid replay settings")
+    if args.judge or args.compare or not args.auto_judge:
+        config.pop("use_spj", None)
+    config.update(testing.overrides(args))
+    if info.get("mode") == "interactive" or info.get("status") == "GENERATOR_ERROR":
+        if args.action != "replay" or info.get("case_seed") is None:
+            raise SystemExit("This failure requires replay with a saved case seed")
+        config.update(interactive=info.get("mode") == "interactive", random_seed=info["seed"])
+        if info.get("mode") == "stress":
+            config["mode"] = "stress"
+        tester = Tester(**testing.configure(task, args, config))
+        with testing.isolated_random():
+            case = tester.run_case(info["case"], case_seed=info["case_seed"])
+        print(testing.describe(case))
+        return int(case.verdict.name != "AC")
+    if not (folder / "input.txt").is_file():
         raise SystemExit("No saved non-interactive input for that failure")
     source = folder / "input.txt"
     expected_path = folder / "expected.txt"
@@ -182,56 +174,45 @@ def failure(args):
             raise SystemExit("Cannot promote without expected output")
         add(task, data, expected)
         return 0
-    safety.guard_script(args, task, task / "main.py")
-    with chdir(task):
-        judge = runpy.run_path("judge.py") if Path("judge.py").exists() else {}
-
-        def verdict(inp, answer):
-            try:
-                proc = subprocess.run(
-                    [sys.executable, "main.py"], input=inp, capture_output=True, text=True, timeout=args.timeout or 2
-                )
-            except subprocess.TimeoutExpired:
-                return "TLE"
-            if proc.returncode:
-                return "RE"
-            if answer is None:
-                if "is_valid" not in judge:
-                    raise SystemExit("Missing expected output or judge.is_valid")
-                ok = judge["is_valid"](inp, proc.stdout)
-            elif "is_accepted" in judge:
-                ok = judge["is_accepted"](inp, proc.stdout, answer)
-            else:
-                ok = proc.stdout == answer
-            return "AC" if ok else "WA"
-
-        current = verdict(data, expected)
-        print(f"seed={info['seed']} case={info['case']} {current}")
-        if args.action == "replay":
-            return int(current != "AC")
-        if current != info["status"]:
-            raise SystemExit("Original failure no longer reproduced")
-        generator = runpy.run_path("generator.py") if Path("generator.py").exists() else {}
-        valid = generator.get("is_valid_input")
-        if not valid or not Path("naive.py").is_file() or expected is None:
-            raise SystemExit("Shrink requires generator.is_valid_input(data), naive.solve(data) and expected output")
-        solve = runpy.run_path("naive.py").get("solve")
-        if not solve or not valid(data) or solve(data) != expected:
+    if expected is None and info.get("status") != "REFERENCE_ERROR":
+        config["mode"] = "stress"
+    tester = Tester(**testing.configure(task, args, config))
+    if info.get("status") == "REFERENCE_ERROR":
+        try:
+            expected = tester.run_reference(data)
+        except TesterError as exc:
+            print(f"REFERENCE_ERROR: {exc}")
+            return 1
+    current = tester.run_input(data, expected_output=expected)
+    print(f"seed={info['seed']} case={info['case']} {testing.describe(current)}")
+    if args.action == "replay":
+        return int(current.verdict.name != "AC")
+    if current.verdict.name != info["status"] or current.verdict.name not in ("WA", "RE", "TLE"):
+        raise SystemExit("Original solver failure no longer reproduced")
+    if expected is None or not Path(tester.generator_path).is_file() or not Path(tester.naive_path).is_file():
+        raise SystemExit(
+            "Shrink requires generator.is_valid_input(data), naive.solve(data) and expected output"
+        )
+    try:
+        if tester.validate_input(data) is not True or tester.run_reference(data) != expected:
             raise SystemExit("Verify generator.is_valid_input and naive.solve on the saved case")
         budget = 100
         while budget:
             for candidate in candidates(data):
                 budget -= 1
-                if valid(candidate):
-                    answer = solve(candidate)
-                    if verdict(candidate, answer) == current:
+                if tester.validate_input(candidate) is True:
+                    answer = tester.run_reference(candidate)
+                    result = tester.run_input(candidate, expected_output=answer)
+                    if result.verdict == current.verdict:
                         data, expected = candidate, answer
                         break
                 if not budget:
                     break
             else:
                 break
-        (folder / "reduced.in").write_text(data)
-        (folder / "reduced.out").write_text(expected)
-        print(f"Saved {folder / 'reduced.in'} ({len(data)} characters). Original retained.")
+    except TesterError as exc:
+        raise SystemExit(str(exc)) from None
+    (folder / "reduced.in").write_text(data)
+    (folder / "reduced.out").write_text(expected)
+    print(f"Saved {folder / 'reduced.in'} ({len(data)} characters). Original retained.")
     return 0

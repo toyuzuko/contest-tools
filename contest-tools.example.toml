@@ -24,6 +24,9 @@ command = ["code", "--reuse-window", "{main_py}"]
 # Selecting a provider does not enable AI generation.
 [ai]
 # default_provider = "omlx"
+# Optional model for local verdict diagnosis, judges and random-test helpers.
+# judge_provider = "omlx"
+# judge_model = "YOUR_CHECKER_MODEL_ID"
 
 [ai.omlx]
 base_url = "http://localhost:8000/v1"

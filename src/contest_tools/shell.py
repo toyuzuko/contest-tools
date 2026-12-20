@@ -39,6 +39,8 @@ edit [LABEL]          Open main.py and select the task
 open LABEL [options]  Run ct open and select the task
 switch LABEL [options]  Run ct switch and select the task
 test [options]        Test the selected task
+ai judge [options]    Generate and validate a special or interactive judge
+ai tester [options]   Prepare random test helpers (also: ai naive, ai generator)
 ai current            Show the active provider and model
 ai models             List models from the active provider
 ai use [PROVIDER [MODEL]]  Choose interactively or set the session provider and model
@@ -144,7 +146,7 @@ def _run_line(
         args.mode_contest = find_contest_dir(current)
     if args.command in ("shell", "interactive"):
         raise SystemExit("already in a ct shell")
-    if args.command == "new" or (args.command == "ai" and args.ai_command in ("current", "models", "solve")):
+    if args.command == "new" or (args.command == "ai" and args.ai_command in ("current", "models", "solve", "judge", "tester", "generator", "naive")):
         if args.provider is None:
             args.provider = options.provider
         if args.provider == options.provider and hasattr(args, "model") and args.model is None:

@@ -611,13 +611,11 @@ def test_random_test_cli_overrides_config(tmp_path: Path, monkeypatch: pytest.Mo
 
     received: dict[str, object] = {}
 
-    def fake_run_tester(**kwargs: object) -> bool:
-        received.update(kwargs)
-        return True
+    def fake_run(task, args, config, **kwargs):
+        received.update(config)
+        return {"AC": config["num_of_cases"]}
 
-    import cplib.tools.tester
-
-    monkeypatch.setattr(cplib.tools.tester, "run_tester", fake_run_tester)
+    monkeypatch.setattr(cli.testing, "run", fake_run)
     start_cwd = Path.cwd()
 
     assert cli.main(["random", "test", "--task-dir", str(task_dir), "--cases", "7", "--seed", "13", "--timeout", "0.5", "--verbose", "--stop-on-failure"]) == 0
@@ -2417,10 +2415,10 @@ def test_ai_solve_retries_after_sample_test_failure(tmp_path: Path, monkeypatch:
     )
 
     prompts: list[str] = []
-    generated = iter(["print('wrong')\n", "print('ok')\n"])
+    generated = iter(["print('wrong')\n", "NO", "print('ok')\n"])
     test_calls = {"count": 0}
 
-    def fake_generate_solution(provider, model, prompt, config):
+    def fake_generate_solution(provider, model, prompt, config, **kwargs):
         prompts.append(prompt)
         return ai.AIResponse(text=next(generated))
 
@@ -2437,9 +2435,10 @@ def test_ai_solve_retries_after_sample_test_failure(tmp_path: Path, monkeypatch:
     assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
     assert test_calls["count"] == 2
-    assert len(prompts) == 2
+    assert len(prompts) == 3
     assert "WA on sample 1" in prompts[1]
-    assert "print('wrong')" in prompts[1]
+    assert "WA on sample 1" in prompts[2]
+    assert "print('wrong')" in prompts[2]
 
 
 def test_ai_solve_uses_float_directive_for_auto_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2494,15 +2493,18 @@ def test_ai_solve_generates_special_judge_when_directive_requests_it(tmp_path: P
     (task_dir / "problem.ja.md").write_text("# problem\n", encoding="utf-8")
 
     tested: list[argparse.Namespace] = []
+    (task_dir / "test").mkdir()
+    (task_dir / "test/sample-1.in").write_text("1\n")
+    (task_dir / "test/sample-1.out").write_text("ok\n")
     prompts: list[str] = []
     responses = iter(
         [
             ai.AIResponse(text="\n".join(["# ct-ai-test:", "# mode: special_judge", "print('ok')", ""])),
-            ai.AIResponse(text="import sys\nraise SystemExit(0)\n"),
+            ai.AIResponse(text="import sys\nraise SystemExit(open(sys.argv[2]).read().strip() != 'ok')\n"),
         ]
     )
 
-    def fake_generate_solution(provider, model, prompt, config):
+    def fake_generate_solution(provider, model, prompt, config, **kwargs):
         prompts.append(prompt)
         return next(responses)
 
@@ -2527,17 +2529,25 @@ def test_ai_solve_generates_interactive_judge_when_directive_requests_it(tmp_pat
     responses = iter(
         [
             ai.AIResponse(text="\n".join(["# ct-ai-test:", "# mode: interactive", "print('ok')", ""])),
-            ai.AIResponse(text="import sys\nraise SystemExit(0)\n"),
+            ai.AIResponse(text="""class InteractiveJudge:
+    init_input = '10\\n'
+    finished = accepted = False
+    def next_input(self, line):
+        self.finished = True
+        self.accepted = line.strip() == 'ok'
+        return ''
+"""),
         ]
     )
 
     monkeypatch.chdir(task_dir)
-    monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config: next(responses))
+    monkeypatch.setattr(cli, "generate_solution", lambda provider, model, prompt, config, **kwargs: next(responses))
     monkeypatch.setattr(cli, "command_test", lambda args: tested.append(args) or 0)
 
     assert cli.main(["ai", "solve", "--practice", "--allow-ai", "--confirm-execute", "ALLOW-AI-CODEGEN", "--test"]) == 0
 
-    assert tested[0].interactive_judge.endswith(" interactive_judge.py")
+    assert tested[0].interactive and tested[0].judge == "interactive_judge.py"
+    assert tested[0].interactive_judge is None
     assert (task_dir / "interactive_judge.py").is_file()
 
 

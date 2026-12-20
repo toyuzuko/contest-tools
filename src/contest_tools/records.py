@@ -40,6 +40,17 @@ def record_result(task, record, passed):
     write_json(safety.local(task) / "test.json", record)
 
 
+def checker_changed(task: Path, record: dict) -> bool:
+    if "checker_hash" in record:
+        checker = task / record["checker"]
+        if not checker.is_file() or safety.digest(checker.read_bytes()) != record["checker_hash"]:
+            return True
+    script = task / "spj.py"
+    return "spj_hash" in record and (
+        not script.is_file() or safety.digest(script.read_bytes()) != record["spj_hash"]
+    )
+
+
 def submissions(task: Path) -> list[dict]:
     entries = [safety.read_state(p) for p in sorted((task / ".ct-local/history").glob("*/state.json"))]
     latest = safety.read_state(task / ".ct-submit/latest.json")
@@ -77,7 +88,7 @@ def preflight(task, script, artifact, url, args, cplib_source_url: str):
     print(f"Mode: {mode} | AI {'OFF' if mode == 'contest' else 'guarded'} | AI markers: {ai}")
     print(f"Sample inputs: {samples['count']}")
     print(
-        f"Last test: {last.get('suite', '-')} {('PASS' if last['passed'] else 'FAIL') if last else 'untested'}"
+        f"Last test: {last.get('suite', '-')} {('PASS' if last['passed'] else last.get('result', 'FAIL')) if last else 'untested'}"
         f" | hash match: {last.get('sha256') == sha} | duplicate: {duplicate}"
     )
     errors = []
@@ -95,6 +106,8 @@ def preflight(task, script, artifact, url, args, cplib_source_url: str):
         errors.append(f"task URL mismatch (expected {expected}). Verify metadata and retest.")
     if duplicate:
         errors.append("duplicate submission")
+    if last.get("result") == "UNCHECKED" or last.get("counts", {}).get("UNCHECKED"):
+        errors.append("UNCHECKED cases cannot verify a submission")
     if last and (not last["passed"] or last["sha256"] != sha):
         errors.append("test failed or artifact changed. Run ct test again.")
     if last and last["artifact"] == artifact.name and last["source"] != artifact.name:
@@ -103,6 +116,8 @@ def preflight(task, script, artifact, url, args, cplib_source_url: str):
             errors.append("original source changed since expansion")
     if last and last["suite"] in ("all", "samples") and last.get("samples") != samples:
         errors.append("samples changed. Run ct test again.")
+    if checker_changed(task, last):
+        errors.append("special judge changed. Run ct test again.")
     if last and last["suite"] in ("custom", "single") and samples["count"]:
         errors.append("only custom cases tested. Run ct test again.")
     if not last or (not samples["count"] and last["suite"] not in ("ahc", "interactive")):

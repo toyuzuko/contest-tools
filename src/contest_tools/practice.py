@@ -98,10 +98,11 @@ def report(args):
         if last:
             source = task / last["source"]
             samples_changed = last["suite"] in ("all", "samples") and records.sample_state(task) != last.get("samples")
-            if samples_changed or not source.is_file() or safety.digest(source.read_bytes()) != last["source_hash"]:
+            if (samples_changed or records.checker_changed(task, last)
+                    or not source.is_file() or safety.digest(source.read_bytes()) != last["source_hash"]):
                 samples = "stale"
             else:
-                samples = ("PASS" if last["passed"] else "FAIL") + "/" + last["suite"]
+                samples = ("PASS" if last["passed"] else last.get("result", "FAIL")) + "/" + last["suite"]
         tags = safety.read_state(task / ".ct-local/practice.json").get("tags", [])
         rows.append((label, status, samples, len(history), result, ",".join(tags)))
     pending = [r for r in rows if r[1] != "AC"]

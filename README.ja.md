@@ -247,6 +247,69 @@ ct test --include-original --strip-comments
 
 3つのオプションは `ct test --ahc` と `ct ahc run` でも使えます。後者2つの展開オプションは `ct expand` と `ct submit` でも使え、`cplib` の展開時だけ適用されます。`--no-expand` と展開オプションは併用できません。`cplib` を import する場合は、未展開のまま提出するのを防ぐため `--no-expand` と `--submit` の併用もできません。
 
+### cplib でのローカルテスト
+
+通常の `ct test` は従来どおり `oj` を使います。`--backend cplib` または次の専用オプションで、隣の `../cplib` の `Tester` を使います。`run_report` と `tools.benchmark` を含む版が必要です。サンプル取得と提出には引き続き `oj` を使います。
+
+```bash
+ct test --backend cplib --samples-only
+ct test --compare unordered_lines
+ct test --compare numeric --abs-tol 1e-6 --rel-tol 1e-6
+ct test --judge judge.py --judge-timeout 3
+ct test --interactive --cases 100 --seed 42
+```
+
+- 固定ケースでは `test/*.in` と対応する `.out` を読みます。`--compare` は `tokens`（既定）、`exact`、`numeric`、`unordered_tokens`、`unordered_lines`、`custom` から選べます。順不同の比較でも重複数は一致する必要があります。最適な木が複数あり得る問題では、各辺の順序を無視するだけでは判定できません。制約と目的値を検査する専用判定器を使ってください。
+- `--judge FILE` は Python の `is_accepted(input_data, output, expected)` を使います。期待出力がない場合は `is_valid(input_data, output)` が必要です。判定できない `UNCHECKED` は `ct test` と提出前チェックを通過しません。
+- `--interactive` は `interactive_judge.py`（なければ `judge.py`）の `InteractiveJudge` を使用します。`init_input` と `next_input(line)` の返り値は文字列です。`finished`、`accepted`、任意の `query_count` と `query_limit` で終了・成否・質問数を管理します。上限超過は `QLE` です。外部のコマンド形式には従来の `oj` 用 `--interactive-judge`、`--judge-command` を使います。
+- `--seeds 1,2,3` は各 seed で指定ケース数を実行します。`--case-seed 123` は保存した個別 seed の1件のみを実行します。失敗した対話の記録は `.ct-local/failures/<番号>/dialogue.json` に保存します。`ct random replay 1` は同じ seed で再実行します。
+
+### 正解が複数ある問題のローカル判定
+
+既存の解答を残して判定器だけを作成する場合は、終了済みのコンテストを `ct shell abc488 --practice` で開きます。次のコマンドはシェル内で一行ずつ実行します。
+
+```text
+task B
+ai judge --allow-ai
+test ai.main.py --no-copy
+```
+
+確認時に `ALLOW-AI-CODEGEN` を入力します。問題ディレクトリから直接実行する場合は `ct ai judge --practice --allow-ai` と `ct test ai.main.py --practice --no-copy` を使います。提出は行いません。
+
+- `ai judge` は問題文を使って `spj.py` を生成します。解答ファイルはプロンプトに含めません。既存の判定器を置き換えるには `--force` が必要です。生成や検証に失敗した場合は既存ファイルを維持します。
+- 静的検査後、各サンプルの公式出力と、説明から認識できた別解を受理し、不正な文字列と余分なトークンを拒否するか確認します。判定器は1回5秒で打ち切ります。この検査だけでは判定の正しさを保証できません。生成コードの実行環境は完全なサンドボックスではありません。
+- `ct test` は `.ct-local/judge.json` に保存された検証済みの判定器を自動選択します。問題文、サンプル、判定器の変更を検出したら停止します。`--no-auto-judge` で自動選択を外せます。`--judge-command`、`--interactive-judge`、`--error` の明示指定が優先されます。通常の `ct test` はAIに問い合わせません。AI生成ファイルの実行には引き続き許可されたモードが必要です。
+
+#### サンプル不一致時の動作
+
+日本語・英語の問題文から複数の出力を許す表現を検出します。通常比較での不一致にこの手掛かりがあると `JUDGE_REQUIRED` と表示します。
+
+`ct ai solve --test`（一括実行も含む）では、特殊判定の指定があれば直接判定器を準備します。指定がなく通常比較でWAになった場合は、解答を再生成する前に、問題文とテストログの末尾を判定用モデルに渡し、出力が一意かを確認します。
+
+| 応答 | 動作 |
+| --- | --- |
+| YES | 複数の出力が有効と判断し、判定器を生成・検証して元の解答を再テストします。判定器の生成と再テストは解答の試行回数を消費しません。 |
+| NO | 通常比較を続けます。再試行の残りがあれば解答を修正します。 |
+| UNKNOWN、応答形式の異常、問題文の手掛かりとNOの矛盾 | `JUDGE_UNCERTAIN` として停止し、解答を維持します。 |
+
+検証済み判定器でもWAになれば、残りの試行で解答を修正します。判定器の検証失敗・異常終了・タイムアウトは `JUDGE_ERROR` として扱います。直近のローカルテスト結果は `ct board` で確認できます。提出後の公式WAにはこの診断を適用しません。
+
+#### AIによる判定器とランダムテストの準備
+
+終了済みの問題ディレクトリで、必要なコマンドを選んで実行します。`ct shell abc488/B --practice` 内では先頭の `ct` と `--practice` を省略できます。各生成操作で `ALLOW-AI-CODEGEN` を確認します。
+
+```bash
+ct ai judge --interactive --practice --allow-ai
+ct ai tester --practice --allow-ai
+ct ai solve --test --practice --allow-ai --random-cases 30 --seeds 0,1,2
+ct ai solve --all --test --practice --allow-ai --interactive-cases 20 --judge-provider omlx --judge-model MODEL
+```
+
+- `ai tester` は `generator.py` と `naive.py` を生成し、なければ `tester.py` と `judge.py` を配置します。`ai generator` と `ai naive` で個別に生成できます。既存ファイルの置換には `--force` が必要です。生成した入力と入力検証関数の整合性、参照解の短いサンプルでの動作、対話判定器の不正入力への反応をそれぞれ確認します。検査は正しさの証明や完全な隔離ではありません。
+- `ai solve --test` は問題文と生成コードの指定を使い、数値誤差、順不同、特殊判定、対話を区別します。`--random-cases N` はサンプル通過後に不足する生成器と参照解を用意して比較します。既存の自作ファイルを再利用します。未編集の標準テンプレートがある場合は編集するか、個別生成で置き換えてください。対話問題では `--interactive-cases`、次に `--random-cases`、未指定なら1件を実行します。`new --ai-solve-all --test` でも同じ検証オプションを使えます。
+- `[ai]` の `judge_provider` と `judge_model` で出力仕様の診断とテスト用コードの生成先を指定します。既定は解答と同じモデルです。解答生成時は `--judge-provider` と `--judge-model`、単独生成時は `--provider` と `--model` で上書きできます。判定器の生成依頼には解答コードを付けません。診断・再試行ではテストの入出力やエラー情報を送ることがあります。
+- `GENERATOR_ERROR`、`REFERENCE_ERROR`、`JUDGE_ERROR` は解答のWAと区別します。`[ai].max_attempts` の範囲で、生成後に変更されていない該当ファイルだけを再生成します。手書きのファイルで失敗した場合は停止します。通常のテスト、反例の再実行、ベンチマークはAIに接続しません。生成ファイルの実行にも許可されたモードが必要です。
+
 ### `ct submit`
 
 - `ct submit`
@@ -285,11 +348,20 @@ ct test --include-original --strip-comments
 - `ct random init`
   - random test 用 helper を作ります。
 - `ct random test`
-  - `tester.py` を実行します。
+  - 標準の `tester.py` の `CONFIG` を読み、cplib の `Tester.run_report` で実行します。
   - 必要なら CLI から設定を上書きできます。
 - `ct random` は opt-in です。helper は要求したときだけ作ります。
 
-標準の `tester.py` は全問正解で 0、失敗時に 1 を返します。既存ファイルは自動更新されません。旧テンプレートでは `run_tester(**CONFIG)` を `raise SystemExit(0 if run_tester(**CONFIG) else 1)` に置き換えてください。
+```bash
+ct random test --solution alternative.py --cases 50 --seeds 1,2,3 --log-format both
+ct random test --mode stress --cases 10 --seed 42
+ct random test --case-seed 123
+ct random replay 1
+ct random shrink 1
+ct random promote 1
+```
+
+`--mode random` は参照解と比較し、`--mode cases` は `cases/` の固定入力を使います。`--mode stress` は `generate_max_testcase()`（未定義なら `generate_testcase()`）を使います。検証関数がない負荷試験と `ct bench` の計測は `UNCHECKED` と表示します。`--generator-timeout`、`--reference-timeout`、`--judge-timeout` は秒単位です。反例の縮小には `generator.is_valid_input`、`naive.solve` と期待出力が必要です。対話は再実行だけに対応します。独自の実行スクリプトは `ct random test my_tester.py` で直接起動できます。
 
 ### `ct main`
 
