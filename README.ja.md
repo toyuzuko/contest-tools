@@ -2,6 +2,12 @@
 
 [English README](README.md)
 
+**公開目的と生成AIの利用**
+
+contest-tools の開発には生成AIを使用しました。[AtCoderの生成AI対策ルール](https://info.atcoder.jp/entry/llm-rules-ja)を踏まえ、コンテスト開始前にどのコードが公開されていたかを第三者が確認できるようにすることが、このリポジトリの主な公開目的です。
+
+解答やテスト用コードを生成するAI機能は、既定で無効です。利用前に、参加するコンテストの最新ルールを確認してください。
+
 AtCoder の問題準備、解答の編集、テスト、提出、復習をターミナルから行う Python 3.11 用 CLI です。ジャッジとの通信には [online-judge-tools](https://github.com/online-judge-tools/oj)、コード展開とランダムテストには [cplib](https://github.com/toyuzuko/cplib) を使います。
 
 ## セットアップ

@@ -2,6 +2,12 @@
 
 [日本語版 README](README.ja.md)
 
+**Why we publish this repository and how we use generative AI**
+
+We used generative AI to develop contest-tools. In light of [AtCoder’s rules on generative AI](https://info.atcoder.jp/entry/llm-rules-en), our main reason for publishing this repository is to let anyone verify which code was publicly available before a contest began.
+
+AI features that generate solutions or test code are off by default. Check the current rules of your contest before using them.
+
 A Python 3.11 CLI for preparing AtCoder tasks, editing solutions, testing, submitting and reviewing results. It uses [online-judge-tools](https://github.com/online-judge-tools/oj) for judge interactions and [cplib](https://github.com/toyuzuko/cplib) for expansion and random testing.
 
 ## Setup
